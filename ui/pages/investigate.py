@@ -1,0 +1,406 @@
+"""Investigate page — Shipment DNA, side-by-side records, and Evidence Passports."""
+
+from __future__ import annotations
+
+import json
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from src.config import DEFAULT_DB_PATH
+from src.money import format_usd
+from src.service import (
+    _rule_and_formula_for_exception,
+    export_order_evidence_formats,
+    get_order_dna,
+    search_shipments,
+)
+from ui.components import (
+    badge_html,
+    base_plotly_layout,
+    navigate_to,
+    render_divider,
+    render_page_header,
+    render_section_header,
+)
+from ui.theme import BORDER_HAIRLINE, GREEN_SECONDARY, INK_FOREST, MUTED_GRAPHITE, RISK_RED
+
+
+def render_investigate() -> None:
+    render_page_header(
+        eyebrow="Shipment DNA  ·  Three-Way Record Inspection",
+        title="Trace every exception to source truth.",
+        subtitle=(
+            "Search by order ID, invoice ID, carrier, or customer. Inspect ERP, tracking, and "
+            "invoice records side by side with full Evidence Passports and raw payload verification."
+        ),
+    )
+
+    # Show & honor incoming KPI / action-queue filters cleanly
+    active_carrier = st.session_state.get("filter_carrier", "All")
+    active_tier = st.session_state.get("filter_tier", "All")
+    active_type = st.session_state.get("filter_type", "All")
+    active_chips = [
+        f"{lbl}: {val}"
+        for lbl, val in (("Carrier", active_carrier), ("Tier", active_tier), ("Category", active_type))
+        if val and val != "All"
+    ]
+    if active_chips:
+        fc_l, fc_r = st.columns([4.0, 1.0])
+        with fc_l:
+            st.markdown(
+                f'<div class="ss-filter-bar"><strong>Active filter scope:</strong> &nbsp;'
+                f'{" &nbsp;·&nbsp; ".join(active_chips)}</div>',
+                unsafe_allow_html=True,
+            )
+        with fc_r:
+            if st.button("Clear scope", width="stretch"):
+                navigate_to("Investigate", carrier="All", tier="All", exception_type="All")
+
+    s_col1, s_col2 = st.columns([2.0, 1.5], gap="medium")
+    with s_col1:
+        search_query = st.text_input(
+            "Search by Order ID, Invoice ID, Carrier, or Customer",
+            value="",
+            placeholder="e.g., ORD-1083, INV-00076, ApexFreight, Northstar...",
+        )
+    results = search_shipments(
+        search_query,
+        db_path=DEFAULT_DB_PATH,
+        carrier=active_carrier,
+        customer_tier=active_tier,
+        exception_type=active_type,
+    )
+    if not results:
+        st.markdown(
+            '<div class="ss-empty-state">No matching shipments or orphan references found under the current search and filter scope. Clear the scope or adjust your search query.</div>',
+            unsafe_allow_html=True,
+        )
+        return
+
+    option_ids = [r["order_id"] for r in results]
+    option_labels = {
+        r["order_id"]: (
+            f"{r['order_id']} · {r['carrier']} · "
+            f"{format_usd(r['exposure_cents']) if r['exposure_cents'] else '$0.00'} "
+            f"({r['exception_count']} exc)"
+        )
+        for r in results
+    }
+
+    preferred_order = st.session_state.get("selected_order_id", "")
+    default_idx = option_ids.index(preferred_order) if preferred_order in option_ids else 0
+
+    with s_col2:
+        selected_order_id = st.selectbox(
+            "Select shipment",
+            option_ids,
+            index=default_idx,
+            format_func=lambda oid: option_labels[oid],
+        )
+
+    st.session_state["selected_order_id"] = selected_order_id
+    st.query_params["order_id"] = selected_order_id
+
+    dna = get_order_dna(selected_order_id, db_path=DEFAULT_DB_PATH)
+    if dna is None:
+        st.error(f"Could not load Shipment DNA for {selected_order_id}.")
+        return
+
+    erp = dna["erp_order"]
+    events = dna["tracking_events"]
+    invoices = dna["invoices"]
+    exceptions = dna["exceptions"]
+
+    # Identity & financial strip
+    s1, s2, s3, s4 = st.columns(4, gap="medium")
+    with s1:
+        status_label = erp["status"] if erp else "ORPHAN (NO ERP)"
+        badge_var = "confirmed" if (dna["is_orphan"] or status_label == "CANCELLED") else "estimated"
+        st.markdown(
+            f"""
+            <div class="ss-kpi-card">
+              <div class="ss-kpi-label">Order & Status</div>
+              <div class="ss-kpi-value" style="font-size:1.38rem;">{dna['order_id']}</div>
+              <div class="ss-kpi-sub">{badge_html(status_label, badge_var)}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with s2:
+        contracted_str = format_usd(dna["contracted_usd_cents"]) if dna["contracted_usd_cents"] is not None else "Missing"
+        st.markdown(
+            f"""
+            <div class="ss-kpi-card">
+              <div class="ss-kpi-label">Contracted Rate</div>
+              <div class="ss-kpi-value" style="font-size:1.38rem;">{contracted_str}</div>
+              <div class="ss-kpi-sub">{erp['customer_tier'] if erp else 'No tier on file'} · {erp['carrier'] if erp else 'Unlinked'}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with s3:
+        delta_str = (
+            f"Delta: {'+' if dna['billing_delta_usd_cents'] > 0 else ''}{format_usd(dna['billing_delta_usd_cents'])}"
+            if dna["billing_delta_usd_cents"] is not None
+            else f"{len(invoices)} unverified invoice(s)"
+        )
+        st.markdown(
+            f"""
+            <div class="ss-kpi-card">
+              <div class="ss-kpi-label">Total Invoiced</div>
+              <div class="ss-kpi-value {'risk' if (dna['billing_delta_usd_cents'] or 0) > 0 else ''}" style="font-size:1.38rem;">{format_usd(dna['total_invoiced_usd_cents'])}</div>
+              <div class="ss-kpi-sub">{delta_str}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with s4:
+        st.markdown(
+            f"""
+            <div class="ss-kpi-card">
+              <div class="ss-kpi-label">Exposure (Dedup)</div>
+              <div class="ss-kpi-value {'risk' if dna['confirmed_cents'] > 0 else ''}" style="font-size:1.38rem;">{format_usd(dna['confirmed_cents'] + dna['estimated_cents'])}</div>
+              <div class="ss-kpi-sub">Conf {format_usd(dna['confirmed_cents'])} · Est {format_usd(dna['estimated_cents'])}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    # SLA window bar + export buttons aligned on a single horizontal strip
+    st.markdown("<div style='height:0.35rem;'></div>", unsafe_allow_html=True)
+    meta_l, meta_r = st.columns([2.4, 1.15], gap="medium")
+    with meta_l:
+        st.markdown(
+            f"""
+            <div class="ss-card-muted" style="font-size:0.81rem; display:flex; flex-wrap:wrap; gap:0.4rem 1.35rem; align-items:center; padding:0.6rem 0.95rem;">
+              <span><strong>Promised:</strong> <span class="ss-mono">{dna['promised_delivery_at'] or 'N/A'}</span></span>
+              <span><strong>Delivered:</strong> <span class="ss-mono">{dna['actual_delivery_at'] or 'Not delivered'}</span></span>
+              <span><strong>Customer:</strong> {erp['customer_name'] if erp else 'Unknown (Orphan)'}</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with meta_r:
+        packs = export_order_evidence_formats(dna)
+        d1, d2, d3 = st.columns(3, gap="small")
+        with d1:
+            st.download_button("JSON", packs["json"], f"{dna['order_id']}_evidence.json", "application/json", width="stretch")
+        with d2:
+            st.download_button("CSV", packs["csv"], f"{dna['order_id']}_evidence.csv", "text/csv", width="stretch")
+        with d3:
+            st.download_button("MD", packs["md"], f"{dna['order_id']}_evidence.md", "text/markdown", width="stretch")
+
+    render_divider()
+
+    # Side-by-side 3-system record inspection (clean unclipped editorial ledger)
+    show_raw = st.toggle("Show original raw payloads alongside normalized fields", value=False)
+    render_section_header(
+        "Side-by-side source records",
+        "Inspect all three disconnected systems simultaneously. Missing records are explicitly marked — never fabricated.",
+    )
+
+    col_erp, col_trk, col_inv = st.columns(3, gap="medium")
+    with col_erp:
+        st.markdown(f"**1. ERP Order** {badge_html('Present' if erp else 'Missing', 'good' if erp else 'confirmed')}", unsafe_allow_html=True)
+        if erp:
+            erp_rows = [
+                ("Order ID", erp["order_id"]),
+                ("Customer", erp["customer_name"]),
+                ("Tier", erp["customer_tier"]),
+                ("Carrier", erp["carrier"]),
+                ("Route", f"{erp['origin_city'] or '—'} → {erp['destination_city'] or '—'}"),
+                ("Status", erp["status"]),
+                ("Created", erp["order_created_at"]),
+                ("Shipped", erp["shipped_at"] or "—"),
+                ("Promised", erp["promised_delivery_at"] or "—"),
+                ("Orig Rate", f"{erp['contracted_rate_orig_cents'] / 100:,.2f} {erp['orig_currency']}"),
+                ("USD Rate", format_usd(erp["contracted_rate_usd_cents"])),
+                ("Quality Flags", erp["data_quality_flags"] or "None"),
+            ]
+            kv_html = "".join(
+                f'<div class="ss-kv-row"><span class="ss-kv-key">{k}</span><span class="ss-kv-val">{v}</span></div>'
+                for k, v in erp_rows
+            )
+            st.markdown(f'<div class="ss-ledger-panel">{kv_html}</div>', unsafe_allow_html=True)
+            if show_raw:
+                st.caption("Raw ERP payload")
+                st.code(json.dumps(json.loads(erp["raw_payload"]), indent=2), language="json", wrap_lines=True)
+        else:
+            st.markdown(
+                '<div class="ss-empty-state">No ERP order exists for this identifier. Preserved as an orphan reference for audit review.</div>',
+                unsafe_allow_html=True,
+            )
+
+    with col_trk:
+        st.markdown(
+            f"**2. Tracking Events ({len(events)})** {badge_html('Present' if events else 'Missing', 'good' if events else 'review')}",
+            unsafe_allow_html=True,
+        )
+        if events:
+            rows_html = "".join(
+                f'<tr>'
+                f'<td class="ss-mono">{e["event_id"]}<br/><span style="color:{MUTED_GRAPHITE}; font-size:0.7rem;">{e["event_timestamp"][:16].replace("T", " ")}Z</span></td>'
+                f'<td><strong>{e["event_status"]}</strong><br/><span style="color:{MUTED_GRAPHITE}; font-size:0.72rem;">{e["location"] or "—"}{" · " + e["data_quality_flags"] if e["data_quality_flags"] else ""}</span></td>'
+                f'</tr>'
+                for e in events
+            )
+            st.markdown(
+                f'<div class="ss-ledger-panel"><table class="ss-mini-table">'
+                f'<thead><tr><th>Event / UTC</th><th>Status / Location</th></tr></thead>'
+                f'<tbody>{rows_html}</tbody></table></div>',
+                unsafe_allow_html=True,
+            )
+            if show_raw:
+                st.caption("Raw tracking webhook payloads")
+                st.code(json.dumps([json.loads(e["raw_payload"]) for e in events], indent=2), language="json", wrap_lines=True)
+        else:
+            st.markdown(
+                '<div class="ss-empty-state">Zero tracking scans recorded for this order ID.</div>',
+                unsafe_allow_html=True,
+            )
+
+    with col_inv:
+        st.markdown(
+            f"**3. Carrier Invoices ({len(invoices)})** {badge_html('Present' if invoices else 'None', 'good' if invoices else 'estimated')}",
+            unsafe_allow_html=True,
+        )
+        if invoices:
+            rows_html = "".join(
+                f'<tr>'
+                f'<td class="ss-mono">{inv["invoice_id"]}<br/><span style="color:{MUTED_GRAPHITE}; font-size:0.7rem;">{inv["invoice_date"][:10]} · {inv["carrier"]}</span></td>'
+                f'<td style="text-align:right;"><strong>{format_usd(inv["amount_usd_cents"])}</strong><br/><span style="color:{MUTED_GRAPHITE}; font-size:0.71rem;">{inv["amount_orig_cents"] / 100:,.2f} {inv["orig_currency"]}</span></td>'
+                f'</tr>'
+                for inv in invoices
+            )
+            st.markdown(
+                f'<div class="ss-ledger-panel"><table class="ss-mini-table">'
+                f'<thead><tr><th>Invoice / Date</th><th style="text-align:right;">USD / Orig</th></tr></thead>'
+                f'<tbody>{rows_html}</tbody></table></div>',
+                unsafe_allow_html=True,
+            )
+            if show_raw:
+                st.caption("Raw invoice payloads")
+                st.code(json.dumps([json.loads(i["raw_payload"]) for i in invoices], indent=2), language="json", wrap_lines=True)
+        else:
+            st.markdown(
+                '<div class="ss-empty-state">No carrier invoice has been received for this order ID.</div>',
+                unsafe_allow_html=True,
+            )
+
+    # Contracted vs Invoiced chart + Chronological timeline
+    if invoices or events:
+        render_divider()
+        vis_l, vis_r = st.columns([1.0, 1.3], gap="medium")
+        with vis_l:
+            render_section_header("Contracted vs. invoiced", "Normalized USD comparison.")
+            labels = []
+            vals = []
+            colors = []
+            if dna["contracted_usd_cents"] is not None:
+                labels.append("Contracted Rate")
+                vals.append(dna["contracted_usd_cents"] / 100.0)
+                colors.append(INK_FOREST)
+            labels.append("Total Invoiced")
+            vals.append(dna["total_invoiced_usd_cents"] / 100.0)
+            is_over = dna["contracted_usd_cents"] is not None and dna["total_invoiced_usd_cents"] > dna["contracted_usd_cents"]
+            colors.append(RISK_RED if is_over else GREEN_SECONDARY)
+
+            fig = go.Figure(
+                go.Bar(
+                    x=labels,
+                    y=vals,
+                    marker_color=colors,
+                    text=[f"${v:,.2f}" for v in vals],
+                    textposition="outside",
+                )
+            )
+            layout = base_plotly_layout(height=240, show_legend=False)
+            layout["yaxis"]["tickprefix"] = "$"
+            layout["yaxis"]["range"] = [0, max(vals + [100]) * 1.24]
+            fig.update_layout(**layout)
+            st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+
+        with vis_r:
+            render_section_header("Chronological timeline", "Ordered by event_timestamp (UTC), not webhook arrival order.")
+            if events:
+                for ev in events:
+                    st.markdown(
+                        f"""
+                        <div style="display:flex; gap:0.85rem; padding:0.42rem 0; border-bottom:1px solid {BORDER_HAIRLINE}; font-size:0.83rem;">
+                          <span class="ss-mono" style="color:{MUTED_GRAPHITE}; min-width:155px;">{ev['event_timestamp']}</span>
+                          <strong>{ev['event_status']}</strong>
+                          <span style="color:{MUTED_GRAPHITE};">{ev['location'] or '—'}</span>
+                          <span class="ss-mono" style="margin-left:auto; color:{MUTED_GRAPHITE};">{ev['event_id']}</span>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+            else:
+                st.caption("No tracking events available to plot.")
+
+    render_divider()
+
+    # Evidence Passports for every associated exception
+    render_section_header(
+        f"Evidence Passports ({len(exceptions)})",
+        "Complete rule attribution, calculation formula, uncertainty classification, and recommended action.",
+    )
+    if not exceptions:
+        st.success("No exceptions detected for this shipment. ERP, tracking, and billing reconcile cleanly.")
+        return
+
+    for exc in exceptions:
+        rule, formula, rec_action = _rule_and_formula_for_exception(exc)
+        exp_val = exc["dedup_confirmed_cents"] + exc["dedup_estimated_cents"]
+        is_conf = exc["exposure_type"] == "confirmed"
+        badge_cls = "confirmed" if is_conf else ("estimated" if exc["exposure_type"] == "estimated" else "review")
+        passport_cls = "ss-passport ss-passport-risk" if is_conf else "ss-passport"
+
+        dedup_html = (
+            f'<div style="margin-top:0.4rem; font-size:0.79rem; color:{MUTED_GRAPHITE};"><strong>Double-count note:</strong> {exc["dedup_note"]}</div>'
+            if exc["dedup_note"]
+            else ""
+        )
+        st.markdown(
+            f"""
+            <div class="{passport_cls}">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+                <div class="ss-passport-title">{exc['exception_id']}  ·  {exc['sub_type'].replace('_', ' ')}</div>
+                <div>
+                  {badge_html(exc['exposure_type'].replace('_', ' '), badge_cls)} &nbsp;
+                  <strong style="font-family:Georgia,serif; font-size:1.05rem; font-variant-numeric:tabular-nums;">{format_usd(exp_val)}</strong>
+                </div>
+              </div>
+              <div style="font-size:0.86rem; margin:0.45rem 0;">{exc['summary']}</div>
+              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:0.4rem 1rem; font-size:0.8rem; border-top:1px solid {BORDER_HAIRLINE}; padding-top:0.5rem;">
+                <div><span style="color:{MUTED_GRAPHITE};">Source IDs:</span> <span class="ss-mono">{exc['order_id'] or '—'} / {exc['invoice_id'] or '—'} / {exc['event_id'] or '—'}</span></div>
+                <div><span style="color:{MUTED_GRAPHITE};">Timestamp:</span> <span class="ss-mono">{exc['event_timestamp'] or '—'}</span></div>
+                <div><span style="color:{MUTED_GRAPHITE};">Applied Rule:</span> {rule}</div>
+                <div><span style="color:{MUTED_GRAPHITE};">Formula:</span> <span class="ss-mono">{formula}</span></div>
+                <div><span style="color:{MUTED_GRAPHITE};">Recommended Action:</span> {rec_action}</div>
+              </div>
+              {dedup_html}
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        btn_l, btn_r, _ = st.columns([1.2, 1.2, 3.0])
+        with btn_l:
+            if st.button("Take action →", key=f"inv_act_{exc['exception_id']}", width="stretch"):
+                navigate_to("Activity", exception_id=exc["exception_id"], order_id=dna["order_id"])
+        with btn_r:
+            if st.button("Simulate in Lab →", key=f"inv_lab_{exc['exception_id']}", width="stretch"):
+                sub_map = {
+                    "OVERCHARGE_DUPLICATE": "DUP_INV",
+                    "OVERCHARGE_CANCELLED": "CANC_INV",
+                    "OVERCHARGE_RATE": "RATE_OVER",
+                    "LATE_DELIVERY": "SLA_CLAIM",
+                    "ORPHAN_INVOICE": "ORPH_INV",
+                    "NO_RECENT_SCAN": "PREVENT_STALL",
+                    "NO_TRACKING_EVENTS": "PREVENT_STALL",
+                }
+                kind = sub_map.get(exc["sub_type"])
+                pre = [f"{kind}::{exc['carrier']}"] if kind else []
+                navigate_to("Recovery Lab", action_ids=pre)
