@@ -9,7 +9,22 @@ from pathlib import Path
 
 from src.config import DEFAULT_DB_PATH
 
-SCHEMA_SQL = """
+TRACKING_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS tracking_events (
+    event_id TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    carrier TEXT NOT NULL,
+    event_status TEXT NOT NULL,
+    event_timestamp TEXT NOT NULL,
+    location TEXT,
+    data_quality_flags TEXT NOT NULL DEFAULT '',
+    raw_payload TEXT NOT NULL,
+    ingested_at TEXT NOT NULL,
+    PRIMARY KEY (carrier, event_id)
+);
+"""
+
+SCHEMA_SQL = f"""
 CREATE TABLE IF NOT EXISTS erp_orders (
     order_id TEXT PRIMARY KEY,
     customer_id TEXT NOT NULL,
@@ -30,17 +45,7 @@ CREATE TABLE IF NOT EXISTS erp_orders (
     ingested_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS tracking_events (
-    event_id TEXT PRIMARY KEY,
-    order_id TEXT NOT NULL,
-    carrier TEXT NOT NULL,
-    event_status TEXT NOT NULL,
-    event_timestamp TEXT NOT NULL,
-    location TEXT,
-    data_quality_flags TEXT NOT NULL DEFAULT '',
-    raw_payload TEXT NOT NULL,
-    ingested_at TEXT NOT NULL
-);
+{TRACKING_TABLE_SQL}
 
 CREATE INDEX IF NOT EXISTS idx_tracking_order_id ON tracking_events (order_id);
 CREATE INDEX IF NOT EXISTS idx_tracking_event_ts ON tracking_events (event_timestamp);
@@ -60,6 +65,18 @@ CREATE TABLE IF NOT EXISTS carrier_invoices (
 );
 
 CREATE INDEX IF NOT EXISTS idx_invoices_order_id ON carrier_invoices (order_id);
+
+CREATE TABLE IF NOT EXISTS customer_refund_claims (
+    claim_id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL,
+    customer_id TEXT,
+    claim_date TEXT NOT NULL,
+    amount_orig_cents INTEGER NOT NULL,
+    orig_currency TEXT NOT NULL,
+    amount_usd_cents INTEGER NOT NULL,
+    raw_payload TEXT NOT NULL,
+    ingested_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS quarantine_records (
     quarantine_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -120,6 +137,17 @@ CREATE TABLE IF NOT EXISTS exception_workflow (
     updated_at TEXT NOT NULL
 );
 
+-- Single source for unpaid, eligible claims and verified balances.
+CREATE VIEW IF NOT EXISTS financial_ledger AS
+SELECT e.*, COALESCE(w.workflow_state, 'OPEN') AS state,
+       COALESCE(w.verified_recovery_cents, 0) AS paid_cents,
+       CASE WHEN w.workflow_state = 'RESOLVED' THEN 0
+            WHEN e.sub_type IN ('OVERCHARGE_CANCELLED', 'OVERCHARGE_DUPLICATE',
+                                'OVERCHARGE_RATE', 'LATE_DELIVERY')
+            THEN MAX(0, e.dedup_confirmed_cents - COALESCE(w.verified_recovery_cents, 0))
+            ELSE 0 END AS eligible_cents
+FROM exceptions e LEFT JOIN exception_workflow w USING (exception_id);
+
 CREATE TABLE IF NOT EXISTS action_audit_log (
     audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
     exception_id TEXT NOT NULL,
@@ -129,6 +157,8 @@ CREATE TABLE IF NOT EXISTS action_audit_log (
     verified_recovery_cents INTEGER NOT NULL DEFAULT 0,
     actor TEXT NOT NULL DEFAULT 'Operations Analyst',
     note TEXT NOT NULL DEFAULT '',
+    exception_snapshot TEXT,
+    receipt_delta_cents INTEGER,
     created_at TEXT NOT NULL
 );
 
@@ -139,6 +169,7 @@ CREATE TABLE IF NOT EXISTS quarantine_audit_log (
     original_payload TEXT NOT NULL,
     edited_payload TEXT NOT NULL,
     outcome TEXT NOT NULL,
+    replay_status TEXT,
     detail TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -146,12 +177,16 @@ CREATE TABLE IF NOT EXISTS quarantine_audit_log (
 
 
 @contextmanager
-def get_connection(db_path: Path | str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
+def get_connection(db_path: Path | str | sqlite3.Connection = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
     """Open a SQLite connection, roll back on error, and always close on exit.
 
     Note: sqlite3's built-in context manager commits/rolls back but does not
     close the connection, which leaks handles and locks DB files on Windows.
     """
+    # A replay owns the outer transaction, including validation and reconciliation.
+    if isinstance(db_path, sqlite3.Connection):
+        yield db_path
+        return
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))
@@ -166,8 +201,35 @@ def get_connection(db_path: Path | str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Co
         conn.close()
 
 
-def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
+def init_db(db_path: Path | str | sqlite3.Connection = DEFAULT_DB_PATH) -> None:
     """Create all SwiftSync tables and indexes if they do not already exist."""
+    if isinstance(db_path, sqlite3.Connection):
+        return
     with get_connection(db_path) as conn:
+        # Upgrade legacy event IDs atomically, preserving rows and audit references.
+        conn.execute("BEGIN IMMEDIATE")
+        columns = conn.execute("PRAGMA table_info(tracking_events)").fetchall()
+        if [c["name"] for c in columns if c["pk"]] == ["event_id"]:
+            conn.execute("ALTER TABLE tracking_events RENAME TO legacy_tracking")
+            conn.execute(TRACKING_TABLE_SQL)
+            conn.execute("INSERT INTO tracking_events SELECT * FROM legacy_tracking ORDER BY rowid")
+            conn.execute("DROP TABLE legacy_tracking")
+        conn.commit()
         conn.executescript(SCHEMA_SQL)
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(action_audit_log)")}
+        if "exception_snapshot" not in columns:
+            conn.execute("ALTER TABLE action_audit_log ADD COLUMN exception_snapshot TEXT")
+        if "receipt_delta_cents" not in columns:
+            conn.execute("ALTER TABLE action_audit_log ADD COLUMN receipt_delta_cents INTEGER")
+        repair_columns = {r["name"] for r in conn.execute("PRAGMA table_info(quarantine_audit_log)")}
+        if "replay_status" not in repair_columns:
+            conn.execute("ALTER TABLE quarantine_audit_log ADD COLUMN replay_status TEXT")
+        for table in ("action_audit_log", "quarantine_audit_log"):
+            for operation in ("UPDATE", "DELETE"):
+                conn.execute(f"""
+                    CREATE TRIGGER IF NOT EXISTS prevent_{table}_{operation}
+                    BEFORE {operation} ON {table}
+                    BEGIN SELECT RAISE(ABORT, 'Audit history is append-only'); END
+                """)
         conn.commit()

@@ -8,7 +8,6 @@ Orphan records (valid syntax, unknown order_id) are preserved in their main tabl
 
 from __future__ import annotations
 
-import csv
 import hashlib
 import json
 import sqlite3
@@ -28,7 +27,8 @@ from src.config import (
     VALID_TRACKING_STATUSES,
 )
 from src.database import get_connection, init_db
-from src.dates import DateParseError, parse_to_iso_utc
+from src.dates import DateParseError, parse_promise, parse_to_iso_utc
+from src.feed_reader import ReadError, csv_records, tracking_records
 from src.money import MoneyParseError, convert_cents_to_usd, parse_money_to_cents
 
 
@@ -52,7 +52,33 @@ def _clean_text(value: object) -> str:
 
 
 def _raw_json(payload: Any) -> str:
-    return json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    text = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return text.encode("utf8", "backslashreplace").decode("utf8")
+
+
+_STATUS_MAP = {s.replace("_", ""): s for s in VALID_TRACKING_STATUSES}
+
+
+def _check_duplicate(conn, table, key, params, raw_payload):
+    """Keep the first accepted version. Conflicting revisions need human review."""
+    existing = conn.execute(f"SELECT raw_payload FROM {table} WHERE {key}", params).fetchone()
+    if not existing or existing["raw_payload"] != raw_payload:
+        raise ValueError(f"Changed record for existing ID in {table}: {params[0]}")
+
+
+def _records(path, conn, stats, ingested_at):
+    reader = tracking_records if stats["source_system"] == "TRACKING" else csv_records
+    for record in reader(path):
+        stats["total_input_records"] += 1
+        if isinstance(record, ReadError):
+            stats["validation_error"] = record.reason
+            inserted, _ = _quarantine_record(
+                conn, stats["source_system"], None, record.reason,
+                _raw_json(record.payload), ingested_at,
+            )
+            stats["quarantined_records" if inserted else "duplicate_skipped"] += 1
+        else:
+            yield record
 
 
 def _quarantine_record(
@@ -68,6 +94,14 @@ def _quarantine_record(
     Returns (inserted_new, skipped_duplicate).
     """
     dedup_key = hashlib.sha256(f"{source_system}|{raw_payload}".encode("utf-8")).hexdigest()
+    # A corrected source row should not return to the queue on a batch retry.
+    repaired = conn.execute(
+        """SELECT 1 FROM quarantine_audit_log
+           WHERE outcome='REPLAY_INSERTED' AND source_system=? AND original_payload=? LIMIT 1""",
+        (source_system, raw_payload),
+    ).fetchone()
+    if repaired:
+        return False, True
     cursor = conn.execute(
         """
         INSERT OR IGNORE INTO quarantine_records
@@ -108,7 +142,7 @@ def _log_run(
 
 def ingest_erp_orders(
     csv_path: Path | str = ERP_RAW_FILE,
-    db_path: Path | str = DEFAULT_DB_PATH,
+    db_path: Path | str | sqlite3.Connection = DEFAULT_DB_PATH,
     ingested_at: str = REPORTING_DATE_ISO,
 ) -> dict[str, Any]:
     """Safely ingest ERP orders CSV into erp_orders table."""
@@ -124,12 +158,8 @@ def ingest_erp_orders(
         "flagged_records": 0,
     }
 
-    with path.open("r", encoding="utf-8", newline="") as fh:
-        rows = list(csv.DictReader(fh))
-
     with get_connection(db_path) as conn:
-        for row in rows:
-            stats["total_input_records"] += 1
+        for row in _records(path, conn, stats, ingested_at):
             raw_payload = _raw_json(row)
             order_id = _clean_text(row.get("order_id"))
 
@@ -154,7 +184,7 @@ def ingest_erp_orders(
                 shipped_raw = _clean_text(row.get("shipped_at"))
                 shipped_at = parse_to_iso_utc(shipped_raw) if shipped_raw else None
                 promised_raw = _clean_text(row.get("promised_delivery_at"))
-                promised_at = parse_to_iso_utc(promised_raw) if promised_raw else None
+                promised_at = parse_promise(promised_raw) if promised_raw else None
 
                 rate_orig_cents, orig_curr = parse_money_to_cents(
                     row.get("contracted_rate"),
@@ -164,6 +194,8 @@ def ingest_erp_orders(
                 )
                 rate_usd_cents = convert_cents_to_usd(rate_orig_cents, orig_curr)
 
+                if rate_usd_cents == 0:
+                    raise MoneyParseError("Contract rate rounds to zero USD cents")
                 carrier, flags = normalize_carrier(row.get("carrier_code"))
                 if not promised_at and status != "CANCELLED":
                     flags.append("MISSING_PROMISED_DELIVERY")
@@ -204,9 +236,13 @@ def ingest_erp_orders(
                     if flags:
                         stats["flagged_records"] += 1
                 else:
+                    _check_duplicate(conn, "erp_orders", "order_id = ?",
+                                     (order_id,), raw_payload)
                     stats["duplicate_skipped"] += 1
 
-            except (ValueError, DateParseError, MoneyParseError) as exc:
+            except (ValueError, DateParseError, MoneyParseError, ArithmeticError) as exc:
+                if isinstance(db_path, sqlite3.Connection):
+                    stats["validation_error"] = str(exc)
                 q_new, q_dup = _quarantine_record(
                     conn,
                     source_system="ERP",
@@ -221,14 +257,15 @@ def ingest_erp_orders(
                     stats["duplicate_skipped"] += 1
 
         _log_run(conn, stats, ingested_at)
-        conn.commit()
+        if not isinstance(db_path, sqlite3.Connection):
+            conn.commit()
 
     return stats
 
 
 def ingest_tracking_events(
     json_path: Path | str = TRACKING_RAW_FILE,
-    db_path: Path | str = DEFAULT_DB_PATH,
+    db_path: Path | str | sqlite3.Connection = DEFAULT_DB_PATH,
     ingested_at: str = REPORTING_DATE_ISO,
 ) -> dict[str, Any]:
     """Safely ingest carrier tracking webhook events JSON into tracking_events table."""
@@ -244,15 +281,8 @@ def ingest_tracking_events(
         "flagged_records": 0,
     }
 
-    with path.open("r", encoding="utf-8") as fh:
-        payload = json.load(fh)
-
-    if not isinstance(payload, list):
-        raise ValueError("Tracking events JSON must be a list of webhook records.")
-
     with get_connection(db_path) as conn:
-        for item in payload:
-            stats["total_input_records"] += 1
+        for item in _records(path, conn, stats, ingested_at):
             raw_payload = _raw_json(item)
             event_id: str | None = None
 
@@ -268,8 +298,9 @@ def ingest_tracking_events(
                 if not order_id:
                     raise ValueError("Missing required field: order_id")
 
-                status = _clean_text(item.get("status")).upper()
-                if status not in VALID_TRACKING_STATUSES:
+                token = "".join(_clean_text(item.get("status")).upper().split()).replace("_", "")
+                status = _STATUS_MAP.get(token)
+                if not status:
                     raise ValueError(f"Invalid tracking status: '{item.get('status')}'")
 
                 event_ts = parse_to_iso_utc(item.get("event_timestamp"))
@@ -300,9 +331,13 @@ def ingest_tracking_events(
                     if flags:
                         stats["flagged_records"] += 1
                 else:
+                    _check_duplicate(conn, "tracking_events", "event_id = ? AND carrier = ?",
+                                     (event_id, carrier), raw_payload)
                     stats["duplicate_skipped"] += 1
 
-            except (ValueError, DateParseError) as exc:
+            except (ValueError, DateParseError, OverflowError) as exc:
+                if isinstance(db_path, sqlite3.Connection):
+                    stats["validation_error"] = str(exc)
                 q_new, q_dup = _quarantine_record(
                     conn,
                     source_system="TRACKING",
@@ -317,14 +352,15 @@ def ingest_tracking_events(
                     stats["duplicate_skipped"] += 1
 
         _log_run(conn, stats, ingested_at)
-        conn.commit()
+        if not isinstance(db_path, sqlite3.Connection):
+            conn.commit()
 
     return stats
 
 
 def ingest_carrier_invoices(
     csv_path: Path | str = INVOICES_RAW_FILE,
-    db_path: Path | str = DEFAULT_DB_PATH,
+    db_path: Path | str | sqlite3.Connection = DEFAULT_DB_PATH,
     ingested_at: str = REPORTING_DATE_ISO,
 ) -> dict[str, Any]:
     """Safely ingest carrier invoices CSV into carrier_invoices table."""
@@ -340,34 +376,56 @@ def ingest_carrier_invoices(
         "flagged_records": 0,
     }
 
-    with path.open("r", encoding="utf-8", newline="") as fh:
-        rows = list(csv.DictReader(fh))
-
     with get_connection(db_path) as conn:
-        for row in rows:
-            stats["total_input_records"] += 1
+        for row in _records(path, conn, stats, ingested_at):
             raw_payload = _raw_json(row)
-            invoice_id = _clean_text(row.get("invoice_id"))
+            kind = _clean_text(row.get("record_type")).upper()
+            inv_status = _clean_text(row.get("invoice_status")).upper() or "BILLED"
+            refund = kind in ("REFUND_CLAIM", "CUSTOMER_REFUND_CLAIM") or inv_status in ("REFUND_CLAIM", "CUSTOMER_REFUND_CLAIM")
+            invoice_id = _clean_text((row.get("claim_id") if refund else "") or row.get("invoice_id"))
 
             try:
+                if kind and not refund and kind not in ("INVOICE", "CARRIER_INVOICE"):
+                    raise ValueError(f"Unsupported ledger record type: {kind}")
                 if not invoice_id:
-                    raise ValueError("Missing required field: invoice_id")
+                    raise ValueError("Missing required field: claim_id" if refund else "Missing required field: invoice_id")
 
                 order_id = _clean_text(row.get("order_id"))
                 if not order_id:
                     raise ValueError("Missing required field: order_id")
 
-                invoice_date = parse_to_iso_utc(row.get("invoice_date"))
+                claim_date = row.get("claim_date") if refund else None
+                claim_amount = row.get("claim_amount") if refund else None
+                invoice_date = parse_to_iso_utc(claim_date or row.get("invoice_date"))
                 amount_orig_cents, orig_curr = parse_money_to_cents(
-                    row.get("invoice_amount"),
+                    claim_amount or row.get("invoice_amount"),
                     row.get("currency"),
                     allow_zero=False,
                     allow_negative=False,
                 )
                 amount_usd_cents = convert_cents_to_usd(amount_orig_cents, orig_curr)
 
+                if amount_usd_cents == 0:
+                    raise MoneyParseError("Ledger amount rounds to zero USD cents")
+                if refund:
+                    cursor = conn.execute(
+                        """INSERT OR IGNORE INTO customer_refund_claims
+                           (claim_id, order_id, customer_id, claim_date, amount_orig_cents,
+                            orig_currency, amount_usd_cents, raw_payload, ingested_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (invoice_id, order_id, _clean_text(row.get("customer_id")) or None,
+                         invoice_date, amount_orig_cents, orig_curr, amount_usd_cents,
+                         raw_payload, ingested_at),
+                    )
+                    if cursor.rowcount:
+                        stats["inserted_records"] += 1
+                    else:
+                        _check_duplicate(conn, "customer_refund_claims", "claim_id = ?",
+                                         (invoice_id,), raw_payload)
+                        stats["duplicate_skipped"] += 1
+                    continue
+
                 carrier, flags = normalize_carrier(row.get("carrier_code"))
-                inv_status = _clean_text(row.get("invoice_status")).upper() or "BILLED"
                 flags_str = ";".join(flags)
 
                 cursor = conn.execute(
@@ -397,9 +455,13 @@ def ingest_carrier_invoices(
                     if flags:
                         stats["flagged_records"] += 1
                 else:
+                    _check_duplicate(conn, "carrier_invoices", "invoice_id = ?",
+                                     (invoice_id,), raw_payload)
                     stats["duplicate_skipped"] += 1
 
-            except (ValueError, DateParseError, MoneyParseError) as exc:
+            except (ValueError, DateParseError, MoneyParseError, ArithmeticError) as exc:
+                if isinstance(db_path, sqlite3.Connection):
+                    stats["validation_error"] = str(exc)
                 q_new, q_dup = _quarantine_record(
                     conn,
                     source_system="INVOICE",
@@ -414,13 +476,14 @@ def ingest_carrier_invoices(
                     stats["duplicate_skipped"] += 1
 
         _log_run(conn, stats, ingested_at)
-        conn.commit()
+        if not isinstance(db_path, sqlite3.Connection):
+            conn.commit()
 
     return stats
 
 
 def ingest_all(
-    db_path: Path | str = DEFAULT_DB_PATH,
+    db_path: Path | str | sqlite3.Connection = DEFAULT_DB_PATH,
     erp_path: Path | str = ERP_RAW_FILE,
     tracking_path: Path | str = TRACKING_RAW_FILE,
     invoices_path: Path | str = INVOICES_RAW_FILE,

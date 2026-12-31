@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from html import escape
 from typing import Any
 
 import plotly.graph_objects as go
@@ -54,6 +55,7 @@ def navigate_to(
     order_id: str | None = None,
     exception_id: str | None = None,
     action_ids: list[str] | None = None,
+    exceptions_only: bool = False,
 ) -> None:
     """Switch active page cleanly while preserving context and query params."""
     if page not in PAGES:
@@ -61,6 +63,10 @@ def navigate_to(
     st.session_state["active_page"] = page
     st.query_params["page"] = page
 
+    if exceptions_only:
+        st.query_params["exceptions_only"] = "1"
+    elif "exceptions_only" in st.query_params:
+        del st.query_params["exceptions_only"]
     if carrier is not None:
         st.session_state["filter_carrier"] = carrier
         st.query_params["carrier"] = carrier
@@ -76,6 +82,8 @@ def navigate_to(
             st.query_params["order_id"] = order_id
         elif "order_id" in st.query_params:
             del st.query_params["order_id"]
+    if order_id is not None and exception_id is None:
+        exception_id = ""
     if exception_id is not None:
         st.session_state["selected_exception_id"] = exception_id
         if exception_id:
@@ -91,18 +99,18 @@ def render_page_header(eyebrow: str, title: str, subtitle: str) -> None:
     """Render editorial serif page header with subtle eyebrow label."""
     st.markdown(
         f"""
-        <div class="ss-eyebrow">{eyebrow}</div>
-        <h1 class="ss-page-title">{title}</h1>
-        <p class="ss-page-subtitle">{subtitle}</p>
+        <div class="ss-eyebrow">{escape(eyebrow)}</div>
+        <h1 class="ss-page-title">{escape(title)}</h1>
+        <p class="ss-page-subtitle">{escape(subtitle)}</p>
         """,
         unsafe_allow_html=True,
     )
 
 
 def render_section_header(title: str, note: str = "") -> None:
-    note_html = f'<div class="ss-section-note">{note}</div>' if note else ""
+    note_html = f'<div class="ss-section-note">{escape(note)}</div>' if note else ""
     st.markdown(
-        f'<div class="ss-section-head">{title}</div>{note_html}',
+        f'<div class="ss-section-head">{escape(title)}</div>{note_html}',
         unsafe_allow_html=True,
     )
 
@@ -112,7 +120,7 @@ def render_divider() -> None:
 
 
 def badge_html(label: str, variant: str = "estimated") -> str:
-    return f'<span class="ss-badge ss-badge-{variant}">{label}</span>'
+    return f'<span class="ss-badge ss-badge-{escape(variant)}">{escape(label)}</span>'
 
 
 def base_plotly_layout(height: int = 290, show_legend: bool = True) -> dict[str, Any]:
@@ -134,17 +142,17 @@ def base_plotly_layout(height: int = 290, show_legend: bool = True) -> dict[str,
             y=1.02,
             xanchor="left",
             x=0,
-            font=dict(size=11, color=MUTED_GRAPHITE),
+            font=dict(size=12, color=MUTED_GRAPHITE),
         ),
         "xaxis": dict(
             showgrid=False,
             linecolor=BORDER_HAIRLINE,
-            tickfont=dict(color=MUTED_GRAPHITE, size=11),
+            tickfont=dict(color=MUTED_GRAPHITE, size=12),
         ),
         "yaxis": dict(
             gridcolor="#ECEEE8",
             zerolinecolor=BORDER_HAIRLINE,
-            tickfont=dict(color=MUTED_GRAPHITE, size=11),
+            tickfont=dict(color=MUTED_GRAPHITE, size=12),
         ),
     }
 
@@ -220,7 +228,7 @@ def make_recovery_comparison_chart(
     prevention_usd: float,
 ) -> go.Figure:
     """Build Recovery Lab before-vs-after waterfall/comparison chart."""
-    labels = ["Baseline Exposure", "Modeled Recovery", "Remaining Exposure", "Future Prevention*"]
+    labels = ["Outstanding", "Recovery", "Remaining", "Prevention*"]
     values = [baseline_usd, recoverable_usd, remaining_usd, prevention_usd]
     colors = [INK_FOREST, ACCENT_LIME, RISK_RED, GREEN_SECONDARY]
 
@@ -229,9 +237,9 @@ def make_recovery_comparison_chart(
             x=labels,
             y=values,
             marker=dict(color=colors, line=dict(color=INK_FOREST, width=0.8)),
-            text=[f"${v:,.0f}" for v in values],
+            text=[f"${v:,.2f}" for v in values],
             textposition="outside",
-            textfont=dict(color=INK_FOREST, size=11),
+            textfont=dict(color=INK_FOREST, size=12),
             hovertemplate="%{x}: $%{y:,.2f}<extra></extra>",
         )
     )

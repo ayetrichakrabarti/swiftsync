@@ -6,6 +6,8 @@ Run locally with:
 
 from __future__ import annotations
 
+import sqlite3
+
 import streamlit as st
 
 from src.config import DEFAULT_DB_PATH, REPORTING_DATE_ISO
@@ -38,7 +40,8 @@ def main() -> None:
     )
 
     # Zero-config initialization for fresh clones and Streamlit Community Cloud
-    ensure_demo_database(DEFAULT_DB_PATH)
+    with st.spinner("Preparing shipment records…"):
+        ensure_demo_database(DEFAULT_DB_PATH)
 
     inject_theme()
     init_session_state()
@@ -48,13 +51,17 @@ def main() -> None:
         st.markdown('<div class="ss-nav-label">Workspace</div>', unsafe_allow_html=True)
 
         active = st.session_state["active_page"]
-        for page_name in PAGES:
+        icons = ["dashboard", "travel_explore", "tune", "database", "mail", "history"]
+        for page_name, icon in zip(PAGES, icons):
+            if page_name == "Data Integrity":
+                st.markdown('<div class="ss-nav-label">Operations</div>', unsafe_allow_html=True)
             is_active = page_name == active
             if st.button(
                 page_name,
                 key=f"nav_{page_name}",
                 type="primary" if is_active else "secondary",
                 width="stretch",
+                icon=f":material/{icon}:",
                 help=PAGE_DESCRIPTIONS[page_name],
             ):
                 if not is_active:
@@ -63,10 +70,9 @@ def main() -> None:
         st.markdown(
             f"""
             <div class="ss-sidebar-foot">
-              <div style="font-weight:600; color:#172B24; margin-bottom:0.2rem;">Every dollar accounted for.</div>
-              <div>Snapshot: <span class="ss-mono">{REPORTING_DATE_ISO[:10]}</span></div>
-              <div>Synthetic demo data · Integer USD cents</div>
-              <div>No login · No external API keys</div>
+              <strong>SwiftShip Logistics</strong><br/>
+              Synthetic data · USD<br/>
+              Snapshot {REPORTING_DATE_ISO[:10]}
             </div>
             """,
             unsafe_allow_html=True,
@@ -84,4 +90,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (sqlite3.Error, OSError):
+        st.error("Could not access the shipment database or source files. Check storage and refresh before retrying.")
+        if st.button("Retry loading"):
+            st.rerun()

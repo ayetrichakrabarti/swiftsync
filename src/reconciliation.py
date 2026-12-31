@@ -33,9 +33,11 @@ from src.config import (
     SLA_PENALTY_PCT_BY_TIER,
     STALLED_RISK_PCT,
     STALLED_THRESHOLD_HOURS,
+    UNKNOWN_CARRIER,
+    FX_RATES_TO_USD,
 )
 from src.database import get_connection, init_db
-from src.dates import parse_timestamp_utc
+from src.dates import parse_promise, parse_timestamp_utc
 from src.money import format_usd, pct_of_cents
 
 
@@ -148,8 +150,35 @@ def _apply_operational_deduplication(exceptions: list[dict[str, Any]]) -> None:
             )
 
 
+def _allocate_billing(invoices, contracted, tolerance):
+    """Allocate one contract allowance in chronological order, across all carriers.
+
+    Repeated full bills from one issuer are removed before measuring the net
+    variance. Equal partial instalments alone are insufficient proof of duplication.
+    """
+    primary = {}
+    duplicates = {}
+    parts = []
+    for inv in invoices:
+        key = (inv["carrier"], inv["orig_currency"], inv["amount_orig_cents"])
+        if key in primary and inv["amount_usd_cents"] >= contracted:
+            duplicates[inv["invoice_id"]] = primary[key]
+        else:
+            primary[key] = inv
+            parts.append(inv)
+    subtotal = sum(i["amount_usd_cents"] for i in parts)
+    excess = subtotal - contracted
+    unallocated = excess if excess > tolerance else 0
+    allocations = {}
+    for inv in reversed(parts):
+        allocated = min(unallocated, inv["amount_usd_cents"])
+        allocations[inv["invoice_id"]] = allocated
+        unallocated -= allocated
+    return duplicates, allocations, subtotal, [i["invoice_id"] for i in parts]
+
+
 def run_reconciliation(
-    db_path: Path | str = DEFAULT_DB_PATH,
+    db_path: Path | str | sqlite3.Connection = DEFAULT_DB_PATH,
     reporting_date: datetime = REPORTING_DATE,
     calculated_at: str = REPORTING_DATE_ISO,
 ) -> dict[str, Any]:
@@ -163,11 +192,23 @@ def run_reconciliation(
             for row in conn.execute("SELECT * FROM erp_orders ORDER BY order_id").fetchall()
         }
 
+        # Upgrade old midnight defaults using the original ERP text, preserving explicit times.
+        for order in orders.values():
+            if (order["promised_delivery_at"] or "").endswith("T00:00:00Z"):
+                raw = json.loads(order["raw_payload"]).get("promised_delivery_at")
+                if raw and parse_promise(raw) != order["promised_delivery_at"]:
+                    order["promised_delivery_at"] = parse_promise(raw)
+                    conn.execute("UPDATE erp_orders SET promised_delivery_at=? WHERE order_id=?",
+                                 (order["promised_delivery_at"], order["order_id"]))
+
         tracking_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
         all_tracking = [
             dict(row)
             for row in conn.execute(
-                "SELECT * FROM tracking_events ORDER BY event_timestamp ASC, event_id ASC"
+                """
+                SELECT *, MIN(rowid) OVER (PARTITION BY event_id) = rowid AS first_use
+                FROM tracking_events ORDER BY event_timestamp, event_id, carrier
+                """
             ).fetchall()
         ]
         for ev in all_tracking:
@@ -180,6 +221,7 @@ def run_reconciliation(
                 "SELECT * FROM carrier_invoices ORDER BY invoice_date ASC, invoice_id ASC"
             ).fetchall()
         ]
+        invoice_index = {inv["invoice_id"]: inv for inv in all_invoices}
         for inv in all_invoices:
             invoices_by_order[inv["order_id"]].append(inv)
 
@@ -283,6 +325,32 @@ def run_reconciliation(
                     )
                 )
 
+            # Use event time, never the order in which the webhooks arrived.
+            contradictory = None
+            reason = None
+            if delivered_events:
+                contradictory = next((e for e in events
+                                      if e["event_timestamp"] > delivered_events[0]["event_timestamp"]
+                                      and e["event_status"] != "DELIVERED"), None)
+                reason = "Tracking changed after delivery"
+            elif latest_event and erp_status == "CANCELLED" and latest_event["event_status"] != "CANCELLED":
+                contradictory, reason = latest_event, "Tracking active after ERP cancellation"
+            elif latest_event and erp_status in ("IN_TRANSIT", "PENDING") and latest_event["event_status"] == "CANCELLED":
+                contradictory, reason = latest_event, "Tracking cancelled while ERP remains open"
+            if contradictory:
+                exceptions.append(_make_exception(
+                    exception_id=f"EXC-CONF-{order_id}-SEQUENCE",
+                    exception_type=EXCEPTION_ORPHAN_CONFLICT, sub_type="STATUS_CONFLICT",
+                    severity="HIGH", order_id=order_id, carrier=carrier, customer_tier=tier,
+                    event_id=contradictory["event_id"], exposure_type="review_required",
+                    event_timestamp=contradictory["event_timestamp"],
+                    summary=f"{reason} on {order_id}: {contradictory['event_status']}.",
+                    evidence={"erp_status": erp_status, "conflict_type": reason,
+                              "tracking_status": contradictory["event_status"],
+                              "delivery_event_id": delivered_events[0]["event_id"] if delivered_events else None},
+                    calculated_at=calculated_at,
+                ))
+
             # Skip SLA & stalled checks for cancelled orders
             if erp_status == "CANCELLED":
                 continue
@@ -354,7 +422,7 @@ def run_reconciliation(
                                 "customer_tier": tier,
                                 "hours_overdue": overdue_hours,
                                 "promised_delivery_at": promised_iso,
-                                "reporting_date": calculated_at,
+                                "reporting_date": reporting_date.isoformat(),
                                 "latest_event_timestamp": latest_event["event_timestamp"] if latest_event else None,
                                 "penalty_pct": str(SLA_PENALTY_PCT_BY_TIER[tier]),
                                 "penalty_cap_usd": format_usd(SLA_PENALTY_CAP_CENTS_BY_TIER[tier]),
@@ -365,12 +433,15 @@ def run_reconciliation(
 
             # --- STALLED SHIPMENT ---
             # Only non-delivered orders without a DELIVERED tracking event
-            if erp_status != "DELIVERED" and not delivered_events:
+            if (erp_status != "DELIVERED" and not delivered_events
+                    and (not latest_event or latest_event["event_status"] != "CANCELLED")):
                 ref_ts_iso = latest_event["event_timestamp"] if latest_event else order["shipped_at"]
                 if ref_ts_iso:
                     ref_dt = parse_timestamp_utc(ref_ts_iso)
-                    silent_hours = round((reporting_date - ref_dt).total_seconds() / 3600.0, 2)
-                    if silent_hours > STALLED_THRESHOLD_HOURS:
+                    # DELAYED is a live scan. Compare before rounding for display.
+                    elapsed = (reporting_date - ref_dt).total_seconds()
+                    if elapsed > STALLED_THRESHOLD_HOURS * 3600:
+                        silent_hours = round(elapsed / 3600, 2)
                         est_risk = pct_of_cents(contracted, STALLED_RISK_PCT)
                         reason = "NO_TRACKING_EVENTS" if not latest_event else "NO_RECENT_SCAN"
                         exceptions.append(
@@ -445,10 +516,22 @@ def run_reconciliation(
             contracted = int(order["contracted_rate_usd_cents"])
             tolerance = calculate_billing_tolerance_cents(contracted)
             tier = order["customer_tier"]
-            carrier = order["carrier"]
             is_cancelled = order["status"] == "CANCELLED"
 
-            for pos, inv in enumerate(inv_list):
+            duplicates, allocations, subtotal, part_ids = _allocate_billing(inv_list, contracted, tolerance)
+            for inv in inv_list:
+                carrier = inv["carrier"]
+                if UNKNOWN_CARRIER not in (carrier, order["carrier"]) and carrier != order["carrier"]:
+                    exceptions.append(_make_exception(
+                        exception_id=f"EXC-CARRIER-{inv['invoice_id']}",
+                        exception_type=EXCEPTION_ORPHAN_CONFLICT, sub_type="CARRIER_MISMATCH",
+                        severity="MEDIUM", order_id=order_id, carrier=carrier, customer_tier=tier,
+                        invoice_id=inv["invoice_id"], exposure_type="review_required",
+                        event_timestamp=inv["invoice_date"],
+                        summary=f"Invoice {inv['invoice_id']} from {carrier} differs from ERP carrier {order['carrier']}.",
+                        evidence={"invoice_carrier": carrier, "erp_carrier": order["carrier"]},
+                        calculated_at=calculated_at,
+                    ))
                 amt = int(inv["amount_usd_cents"])
                 if is_cancelled:
                     exceptions.append(
@@ -481,9 +564,8 @@ def run_reconciliation(
                             calculated_at=calculated_at,
                         )
                     )
-                elif pos > 0:
-                    # Distinct invoice_id billing the same order a second+ time
-                    first_inv = inv_list[0]
+                elif inv["invoice_id"] in duplicates:
+                    first_inv = duplicates[inv["invoice_id"]]
                     exceptions.append(
                         _make_exception(
                             exception_id=f"EXC-BILL-DUP-{inv['invoice_id']}",
@@ -517,8 +599,8 @@ def run_reconciliation(
                             calculated_at=calculated_at,
                         )
                     )
-                elif amt - contracted > tolerance:
-                    overcharge = amt - contracted
+                elif allocations[inv["invoice_id"]]:
+                    overcharge = allocations[inv["invoice_id"]]
                     exceptions.append(
                         _make_exception(
                             exception_id=f"EXC-BILL-RATE-{inv['invoice_id']}",
@@ -537,13 +619,16 @@ def run_reconciliation(
                             promised_delivery_at=order["promised_delivery_at"],
                             summary=(
                                 f"Invoice {inv['invoice_id']} ({carrier}) overcharged order {order_id} "
-                                f"by {format_usd(overcharge)} (invoiced {format_usd(amt)} vs contracted "
+                                f"by {format_usd(overcharge)} (combined {format_usd(subtotal)} vs contracted "
                                 f"{format_usd(contracted)}, tolerance {format_usd(tolerance)})."
                             ),
                             evidence={
                                 "customer_name": order["customer_name"],
                                 "tolerance_cents": tolerance,
                                 "variance_cents": overcharge,
+                                "component_invoice_ids": part_ids,
+                                "combined_cents": subtotal,
+                                "order_excess_cents": subtotal - contracted,
                                 "invoice_orig_currency": inv["orig_currency"],
                                 "invoice_orig_cents": inv["amount_orig_cents"],
                                 "order_orig_currency": order["orig_currency"],
@@ -554,12 +639,32 @@ def run_reconciliation(
                         )
                     )
 
+        # A refund request is unverified. Do not add it to SLA exposure or freight.
+        for claim in conn.execute("SELECT * FROM customer_refund_claims"):
+            order = orders.get(claim["order_id"])
+            if order and (not claim["customer_id"] or claim["customer_id"] == order["customer_id"]):
+                continue
+            exceptions.append(_make_exception(
+                exception_id=f"EXC-REFUND-{claim['claim_id']}",
+                exception_type=EXCEPTION_ORPHAN_CONFLICT, sub_type="REFUND_REFERENCE_CONFLICT",
+                severity="MEDIUM", order_id=claim["order_id"],
+                carrier=order["carrier"] if order else UNKNOWN_CARRIER,
+                customer_tier=order["customer_tier"] if order else None,
+                exposure_type="review_required", event_timestamp=claim["claim_date"],
+                summary=f"Refund claim {claim['claim_id']} has no matching ERP order/customer.",
+                evidence=dict(claim), calculated_at=calculated_at,
+            ))
+
         # 3) Orphan tracking events
         for ev in all_tracking:
             if ev["order_id"] not in orders:
+                # Keep the original workflow ID stable if another carrier later reuses it.
+                orphan_id = f"EXC-ORPH-TRK-{ev['event_id']}"
+                if not ev["first_use"]:
+                    orphan_id = f"EXC-ORPH-CARRIER-{len(ev['carrier'])}:{ev['carrier']}{ev['event_id']}"
                 exceptions.append(
                     _make_exception(
-                        exception_id=f"EXC-ORPH-TRK-{ev['event_id']}",
+                        exception_id=orphan_id,
                         exception_type=EXCEPTION_ORPHAN_CONFLICT,
                         sub_type="ORPHAN_TRACKING",
                         severity="LOW",
@@ -586,6 +691,19 @@ def run_reconciliation(
 
         # 4) Prevent double-counting between overlapping SLA & Stalled exceptions
         _apply_operational_deduplication(exceptions)
+        for exc in exceptions:
+            evidence = json.loads(exc["evidence_json"])
+            order = orders.get(exc["order_id"])
+            if order:
+                evidence.update(order_orig_currency=order["orig_currency"],
+                                order_orig_cents=order["contracted_rate_orig_cents"],
+                                order_fx=str(FX_RATES_TO_USD[order["orig_currency"]]))
+            if exc["invoice_id"]:
+                invoice = invoice_index[exc["invoice_id"]]
+                evidence.update(invoice_orig_currency=invoice["orig_currency"],
+                                invoice_orig_cents=invoice["amount_orig_cents"],
+                                invoice_fx=str(FX_RATES_TO_USD[invoice["orig_currency"]]))
+            exc["evidence_json"] = json.dumps(evidence, sort_keys=True)
 
         # Replace exceptions atomically so re-running reconciliation is idempotent
         conn.execute("DELETE FROM exceptions")
@@ -609,30 +727,63 @@ def run_reconciliation(
             """,
             exceptions,
         )
-        conn.commit()
+        conn.execute("PRAGMA user_version = 1")
+        if not isinstance(db_path, sqlite3.Connection):
+            conn.commit()
 
     return get_reconciliation_summary(db_path)
 
 
-def get_reconciliation_summary(db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, Any]:
-    """Compute portfolio totals, breakdowns, and top-3 corrective actions from SQLite."""
+def _build_exception_where(
+    carrier: str | None = None,
+    customer_tier: str | None = None,
+    exception_type: str | None = None,
+) -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if carrier and carrier != "All":
+        clauses.append("carrier = ?")
+        params.append(carrier)
+    if customer_tier and customer_tier != "All":
+        clauses.append("customer_tier = ?")
+        params.append(customer_tier)
+    if exception_type and exception_type != "All":
+        clauses.append("exception_type = ?")
+        params.append(exception_type)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where, params
+
+
+def get_reconciliation_summary(
+    db_path: Path | str | sqlite3.Connection = DEFAULT_DB_PATH,
+    carrier: str | None = None,
+    customer_tier: str | None = None,
+    exception_type: str | None = None,
+) -> dict[str, Any]:
+    """Aggregate the same deduplicated exception rows used by the dashboard ledger."""
+    where, params = _build_exception_where(carrier, customer_tier, exception_type)
+    orders_where, orders_params = _build_exception_where(carrier, customer_tier)
     with get_connection(db_path) as conn:
         totals_row = conn.execute(
-            """
+            f"""
             SELECT
                 COUNT(*) AS exception_count,
                 COALESCE(SUM(confirmed_cents), 0) AS gross_confirmed_cents,
                 COALESCE(SUM(estimated_cents), 0) AS gross_estimated_cents,
                 COALESCE(SUM(dedup_confirmed_cents), 0) AS confirmed_cents,
-                COALESCE(SUM(dedup_estimated_cents), 0) AS estimated_cents
-            FROM exceptions
-            """
+                COALESCE(SUM(dedup_estimated_cents), 0) AS estimated_cents,
+                COALESCE(SUM(paid_cents), 0) AS verified_cents,
+                COALESCE(SUM(eligible_cents), 0) AS potential_recovery_cents,
+                COALESCE(SUM(CASE WHEN sub_type='ORPHAN_INVOICE' THEN dedup_estimated_cents END),0)
+                    AS unverified_invoice_cents
+            FROM financial_ledger {where}
+            """, params
         ).fetchone()
 
         by_type = [
             dict(r)
             for r in conn.execute(
-                """
+                f"""
                 SELECT
                     exception_type,
                     COUNT(*) AS exception_count,
@@ -641,17 +792,17 @@ def get_reconciliation_summary(db_path: Path | str = DEFAULT_DB_PATH) -> dict[st
                     COALESCE(SUM(dedup_confirmed_cents), 0) AS dedup_confirmed_cents,
                     COALESCE(SUM(dedup_estimated_cents), 0) AS dedup_estimated_cents,
                     COALESCE(SUM(dedup_confirmed_cents + dedup_estimated_cents), 0) AS dedup_total_cents
-                FROM exceptions
+                FROM exceptions {where}
                 GROUP BY exception_type
                 ORDER BY dedup_total_cents DESC, exception_count DESC
-                """
+                """, params
             ).fetchall()
         ]
 
         by_carrier = [
             dict(r)
             for r in conn.execute(
-                """
+                f"""
                 SELECT
                     carrier,
                     COUNT(*) AS exception_count,
@@ -660,10 +811,10 @@ def get_reconciliation_summary(db_path: Path | str = DEFAULT_DB_PATH) -> dict[st
                     COALESCE(SUM(dedup_confirmed_cents), 0) AS dedup_confirmed_cents,
                     COALESCE(SUM(dedup_estimated_cents), 0) AS dedup_estimated_cents,
                     COALESCE(SUM(dedup_confirmed_cents + dedup_estimated_cents), 0) AS dedup_total_cents
-                FROM exceptions
+                FROM exceptions {where}
                 GROUP BY carrier
                 ORDER BY dedup_total_cents DESC, exception_count DESC
-                """
+                """, params
             ).fetchall()
         ]
 
@@ -671,20 +822,22 @@ def get_reconciliation_summary(db_path: Path | str = DEFAULT_DB_PATH) -> dict[st
         top_actions = [
             dict(r)
             for r in conn.execute(
-                """
+                f"""
                 SELECT
                     carrier,
                     exception_type,
                     COUNT(*) AS exception_count,
-                    COALESCE(SUM(dedup_confirmed_cents), 0) AS confirmed_cents,
+                    COALESCE(SUM(eligible_cents), 0) AS confirmed_cents,
                     COALESCE(SUM(dedup_estimated_cents), 0) AS estimated_cents,
-                    COALESCE(SUM(dedup_confirmed_cents + dedup_estimated_cents), 0) AS total_cents
-                FROM exceptions
+                    COALESCE(SUM(eligible_cents + dedup_estimated_cents), 0) AS total_cents
+                FROM (SELECT * FROM financial_ledger
+                      WHERE state != 'RESOLVED' AND eligible_cents + dedup_estimated_cents > 0)
+                {where}
                 GROUP BY carrier, exception_type
                 HAVING total_cents > 0
                 ORDER BY total_cents DESC, confirmed_cents DESC, exception_count DESC
                 LIMIT 3
-                """
+                """, params
             ).fetchall()
         ]
 
@@ -701,7 +854,7 @@ def get_reconciliation_summary(db_path: Path | str = DEFAULT_DB_PATH) -> dict[st
             )
 
         sla_row = conn.execute(
-            """
+            f"""
             SELECT
                 COUNT(*) AS eligible_orders,
                 SUM(CASE WHEN EXISTS (
@@ -715,9 +868,9 @@ def get_reconciliation_summary(db_path: Path | str = DEFAULT_DB_PATH) -> dict[st
                     WHERE e.order_id = o.order_id
                       AND e.exception_type = 'SLA_BREACH'
                 ) THEN 1 ELSE 0 END) AS total_breaches
-            FROM erp_orders o
+            FROM (SELECT * FROM erp_orders {orders_where}) o
             WHERE o.status != 'CANCELLED' AND o.promised_delivery_at IS NOT NULL
-            """
+            """, orders_params
         ).fetchone()
 
         quarantine_count = conn.execute("SELECT COUNT(*) FROM quarantine_records").fetchone()[0]
@@ -730,9 +883,16 @@ def get_reconciliation_summary(db_path: Path | str = DEFAULT_DB_PATH) -> dict[st
     confirmed_breaches = int(sla_row["confirmed_breaches"] or 0)
     total_breaches = int(sla_row["total_breaches"] or 0)
 
+    if exception_type not in (None, "All", EXCEPTION_SLA_BREACH):
+        confirmed_breaches = total_breaches = 0
+
     return {
         "exception_count": int(totals_row["exception_count"]),
         "gross_total_cents": gross_total,
+        "verified_cents": totals_row["verified_cents"],
+        "potential_recovery_cents": totals_row["potential_recovery_cents"],
+        "unverified_invoice_cents": totals_row["unverified_invoice_cents"],
+        "outstanding_cents": dedup_total - totals_row["verified_cents"],
         "overlap_removed_cents": gross_total - dedup_total,
         "confirmed_cents": dedup_confirmed,
         "estimated_cents": dedup_estimated,

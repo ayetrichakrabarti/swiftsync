@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from html import escape
 
 import pandas as pd
 import streamlit as st
@@ -27,15 +28,13 @@ from ui.theme import MUTED_GRAPHITE
 
 def render_data_integrity() -> None:
     render_page_header(
-        eyebrow="Data Integrity  ·  Smart Repair Studio",
-        title="Quarantine safely. Repair with proof.",
-        subtitle=(
-            "Every unreadable record is preserved with its original payload and exact failure reason. "
-            "Edit and replay records through the real ingestion engine, or stress-test schema drift "
-            "inside an isolated dirty-feed simulator."
-        ),
+        eyebrow="Operations   /   Data integrity",
+        title="Smart Repair Studio",
+        subtitle="Correct quarantined records or test a feed change in the isolated simulator.",
     )
 
+    if message := st.session_state.pop("repair_confirmation", None):
+        st.success(message)
     health = get_data_health_summary(DEFAULT_DB_PATH)
     m1, m2, m3, m4 = st.columns(4, gap="medium")
     with m1:
@@ -70,16 +69,16 @@ def render_data_integrity() -> None:
     render_divider()
 
     tab_repair, tab_sim, tab_audit = st.tabs([
-        f"Quarantine Repair Queue ({health['quarantined_total']})",
-        "Dirty-Feed Simulator (Isolated)",
-        "Repair Audit History",
+        f"Repair queue ({health['quarantined_total']})",
+        "Dirty-Feed Simulator",
+        "Repair history",
     ])
 
     with tab_repair:
         src_filter = st.selectbox("Filter by source system", ["All", "ERP", "TRACKING", "INVOICE"])
         q_records = get_quarantine_records(DEFAULT_DB_PATH, source_system=src_filter)
         if not q_records:
-            st.success("No quarantined records remain for this filter.")
+            st.info("No quarantined records remain for this filter.")
         else:
             q_df = pd.DataFrame([
                 {
@@ -111,7 +110,7 @@ def render_data_integrity() -> None:
                 st.markdown(f"**Original quarantined payload** {badge_html('Immutable', 'estimated')}", unsafe_allow_html=True)
                 st.markdown(
                     f'<div class="ss-passport ss-passport-risk" style="padding:0.65rem 0.9rem; margin:0.35rem 0 0.6rem 0; font-size:0.83rem;">'
-                    f'<strong style="color:#A34335;">Failure reason:</strong> {rec["error_reason"]}'
+                    f'<strong style="color:#A34335;">Failure reason:</strong> {escape(rec["error_reason"])}'
                     f'</div>',
                     unsafe_allow_html=True,
                 )
@@ -128,6 +127,8 @@ def render_data_integrity() -> None:
                     value=json.dumps(suggestion["suggested_payload"], indent=2),
                     height=265,
                     key=f"repair_json_{selected_qid}",
+                    on_change=st.session_state.update,
+                    args=({f"repair_ok_{selected_qid}": False},),
                 )
                 human_ok = st.checkbox(
                     "I verified this correction against source documents",
@@ -147,10 +148,16 @@ def render_data_integrity() -> None:
                     else:
                         result = replay_quarantined_record(selected_qid, parsed, db_path=DEFAULT_DB_PATH)
                         if result["success"]:
-                            st.success(f"{result['outcome']}: {result['detail']}")
+                            st.session_state.repair_confirmation = (
+                                f"Repaired quarantine entry #{selected_qid}. {result['detail']}"
+                            )
                             st.rerun()
                         else:
-                            st.warning(f"{result['outcome']}: {result['detail']}")
+                            message = f"{result['status'].title()} · {result['detail']}"
+                            if result["status"] == "rejected":
+                                st.error(message)
+                            else:
+                                st.info(message)
 
     with tab_sim:
         render_section_header(
@@ -169,7 +176,7 @@ def render_data_integrity() -> None:
             sim_ooo = st.checkbox("Out-of-order tracking events", value=True)
 
         if st.button("Run Isolated Dirty-Feed Simulation →", type="primary"):
-            sim_out = run_dirty_feed_simulation(
+            sim_out = _simulate(
                 db_path=DEFAULT_DB_PATH,
                 include_renamed_erp_columns=sim_renamed,
                 apply_schema_adapter=sim_adapter,
@@ -233,13 +240,20 @@ def render_data_integrity() -> None:
                         "Log ID": a["log_id"],
                         "Quarantine ID": a["quarantine_id"],
                         "Source": a["source_system"],
-                        "Outcome": a["outcome"],
+                        "Outcome": a["replay_status"] or a["outcome"],
                         "Detail": a["detail"],
                         "Timestamp": a["created_at"],
+                        "Original": a["original_payload"],
+                        "Edited": a["edited_payload"],
                     }
                     for a in audit
                 ]),
                 width="stretch",
                 hide_index=True,
             )
-            st.caption(f"Original and edited payloads are permanently preserved in SQLite (`quarantine_audit_log`).")
+            st.caption(f"Original and edited payloads are retained in this SQLite database (`quarantine_audit_log`).")
+
+
+def _simulate(**options):
+    with st.spinner("Running on a separate database…"):
+        return run_dirty_feed_simulation(**options)

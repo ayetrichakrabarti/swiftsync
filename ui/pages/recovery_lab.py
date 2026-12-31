@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from html import escape
+
 import pandas as pd
 import streamlit as st
 
@@ -28,13 +30,9 @@ from ui.theme import BORDER_HAIRLINE, MUTED_GRAPHITE
 
 def render_recovery_lab() -> None:
     render_page_header(
-        eyebrow="Flagship  ·  Counterfactual Reconciliation Engine",
-        title="Model recovery before spending an hour.",
-        subtitle=(
-            "Select corrective actions or optimize within an effort budget. Every simulation runs on "
-            "an isolated temporary SQLite copy using a claim-level ledger — operational records are "
-            "never mutated and historical SLA metrics are always preserved."
-        ),
+        eyebrow="Planning   /   Simulation",
+        title="Recovery Lab",
+        subtitle="Choose an effort budget to compare eligible claims. Simulations leave operational records unchanged.",
     )
 
     claims, interventions = build_claim_ledger_and_interventions(DEFAULT_DB_PATH)
@@ -48,15 +46,21 @@ def render_recovery_lab() -> None:
         for item in interventions:
             st.session_state[f"lab_chk_{item.action_id}"] = item.action_id in id_set
 
+    default_budget = 6.0
     # Initialize Lab selection state cleanly (accept redirects from Overview / Investigate)
     if "lab_selected_ids" not in st.session_state:
         pre = [aid for aid in st.session_state.get("preselected_action_ids", []) if aid in all_ids]
-        _apply_lab_selection(pre if pre else [i.action_id for i in recovery_interventions[:3]])
+        if pre:
+            _apply_lab_selection(pre)
+        else:
+            plan = optimize_recovery_plan(interventions, default_budget)
+            _apply_lab_selection(plan["selected_action_ids"])
+            st.session_state["lab_last_opt"] = plan
         st.session_state["preselected_action_ids"] = []
     elif st.session_state.get("preselected_action_ids"):
         pre = [aid for aid in st.session_state["preselected_action_ids"] if aid in all_ids]
-        if pre:
-            _apply_lab_selection(pre)
+        _apply_lab_selection(pre)
+        st.session_state.pop("lab_last_opt", None)
         st.session_state["preselected_action_ids"] = []
 
     # Guarantee checkbox keys exist before rendering
@@ -64,37 +68,32 @@ def render_recovery_lab() -> None:
     for item in interventions:
         st.session_state.setdefault(f"lab_chk_{item.action_id}", item.action_id in _sel_set)
 
-    # Effort-budget optimizer bar
-    st.markdown(
-        f'<div class="ss-kpi-label" style="margin-bottom:0.35rem;">Deterministic Effort-Budget Optimizer  ·  '
-        f'{badge_html("Simulation Only", "sim")} &nbsp;{badge_html("Isolated Temp DB", "estimated")}</div>',
-        unsafe_allow_html=True,
-    )
-    opt_c1, opt_c2, opt_c3, opt_c4 = st.columns([1.4, 1.3, 1.0, 1.0], gap="medium")
+    if not interventions:
+        st.info("No eligible claims or prevention actions remain. Review verified receipts in Activity.")
+        return
+
+    opt_c1, opt_c2, opt_c3, opt_c4 = st.columns([1.55, 1.35, 1, 1], vertical_alignment="center")
     with opt_c1:
         budget_hours = st.slider(
-            "Available operations effort budget (hours)",
+            "Effort budget (hours)",
             min_value=1.0,
             max_value=24.0,
-            value=6.0,
-            step=0.5,
+            value=default_budget,
+            step=0.25,
         )
     with opt_c2:
-        st.markdown("<div style='height:1.45rem;'></div>", unsafe_allow_html=True)
-        include_prev = st.checkbox("Include future stalled prevention", value=False)
+        include_prev = st.checkbox("Include prevention", value=False)
     with opt_c3:
-        st.markdown("<div style='height:1.38rem;'></div>", unsafe_allow_html=True)
         if st.button("Optimize plan →", type="primary", width="stretch"):
             opt_result = optimize_recovery_plan(interventions, budget_hours, include_prevention=include_prev)
             _apply_lab_selection(opt_result["selected_action_ids"])
             st.session_state["lab_last_opt"] = opt_result
             st.rerun()
     with opt_c4:
-        st.markdown("<div style='height:1.38rem;'></div>", unsafe_allow_html=True)
         c_all, c_clr = st.columns(2)
         with c_all:
             if st.button("All", width="stretch"):
-                _apply_lab_selection([i.action_id for i in recovery_interventions])
+                _apply_lab_selection(all_ids if include_prev else [i.action_id for i in recovery_interventions])
                 st.session_state.pop("lab_last_opt", None)
                 st.rerun()
         with c_clr:
@@ -104,9 +103,12 @@ def render_recovery_lab() -> None:
                 st.rerun()
 
     if "lab_last_opt" in st.session_state:
-        opt = st.session_state["lab_last_opt"]
+        opt = optimize_recovery_plan(interventions, budget_hours, include_prev)
+        if opt != st.session_state["lab_last_opt"]:
+            _apply_lab_selection(opt["selected_action_ids"])
+            st.session_state["lab_last_opt"] = opt
         st.caption(
-            f"Optimizer ({opt['algorithm']}): selected **{len(opt['selected_action_ids'])}** actions "
+            f"Optimized plan · **{len(opt['selected_action_ids'])}** actions "
             f"using **{opt['used_hours']:.2f} / {opt['budget_hours']:.2f} hrs** for modeled value "
             f"**{format_usd(opt['modeled_value_cents'])}**."
         )
@@ -117,29 +119,39 @@ def render_recovery_lab() -> None:
     base = sim_result["baseline"]
     sim = sim_result["simulated"]
 
+    if sim["effort_hours"] > budget_hours:
+        st.warning("Manual selection exceeds the displayed budget. Optimize to fit the available hours.")
+    st.caption(
+        f"Verified receipts {format_usd(base['verified_cents'])} already deducted · "
+        f"Eligible unpaid balance {format_usd(base['potential_recovery_cents'])} · "
+        f"Orphan invoices to verify {format_usd(base['unverified_invoice_cents'])}. "
+        "Bundles cover all tiers for the carrier. Full carrier acceptance is an upper bound. Prevention assumes all selected stalled risk "
+        "can be avoided. Neither amount is cash received."
+    )
+
     # Hero simulated outcome strip
     h_left, h_right = st.columns([1.45, 1.0], gap="medium")
     with h_left:
         st.markdown(
             f"""
             <div class="ss-hero">
-              <div class="ss-hero-eyebrow">Simulated Remaining Exposure  ·  Not Actual Cash Recovered</div>
+              <div class="ss-hero-eyebrow">Remaining exposure if all selected claims succeed</div>
               <div class="ss-hero-value">{format_usd(sim['remaining_exposure_cents'])}</div>
               <div class="ss-hero-split">
                 <div>
-                  <div class="ss-hero-metric-label">Baseline Exposure</div>
+                  <div class="ss-hero-metric-label">Outstanding</div>
                   <div class="ss-hero-metric-val">{format_usd(base['total_at_risk_cents'])}</div>
                 </div>
                 <div>
-                  <div class="ss-hero-metric-label">Modeled Recovery</div>
+                  <div class="ss-hero-metric-label">Potential recovery</div>
                   <div class="ss-hero-metric-val lime">{format_usd(sim['recoverable_cents'])}</div>
                 </div>
                 <div>
-                  <div class="ss-hero-metric-label">Future Prevention</div>
+                  <div class="ss-hero-metric-label">Prevention</div>
                   <div class="ss-hero-metric-val">{format_usd(sim['future_prevention_cents'])}</div>
                 </div>
                 <div>
-                  <div class="ss-hero-metric-label">Recovery / Hour</div>
+                  <div class="ss-hero-metric-label">Recovery / hour</div>
                   <div class="ss-hero-metric-val">{format_usd(sim['recovery_per_hour_cents'])}/hr</div>
                 </div>
               </div>
@@ -152,7 +164,7 @@ def render_recovery_lab() -> None:
         st.markdown(
             f"""
             <div class="ss-card" style="height:100%;">
-              <div class="ss-kpi-label">Scenario Accounting & Historical Integrity</div>
+              <div class="ss-kpi-label">Plan details</div>
               <div style="display:grid; grid-template-columns:1fr 1fr; gap:0.55rem 0.9rem; font-size:0.84rem; margin-top:0.35rem;">
                 <div><span style="color:{MUTED_GRAPHITE};">Exceptions addressed:</span> <strong>{sim['exceptions_addressed']}</strong></div>
                 <div><span style="color:{MUTED_GRAPHITE};">Exceptions remaining:</span> <strong>{sim['exceptions_remaining']}</strong></div>
@@ -225,20 +237,22 @@ def render_recovery_lab() -> None:
 
     # Interactive selection of interventions
     render_section_header(
-        "Select interventions to simulate",
+        "Choose actions",
         "Sorted by modeled value per estimated hour. Check or uncheck any action to recalculate immediately.",
     )
 
     tab_rec, tab_prev, tab_ledger = st.tabs([
-        f"Current Recovery ({len(recovery_interventions)})",
-        f"Future Prevention ({len(prevention_interventions)})",
-        f"Claim Ledger & Assumptions ({len(claims)})",
+        f"Recovery ({len(recovery_interventions)})",
+        f"Prevention ({len(prevention_interventions)})",
+        f"Ledger & assumptions ({len(claims)})",
     ])
 
     updated_selection = set(selected_ids)
     changed = False
 
     with tab_rec:
+        if not recovery_interventions:
+            st.info("No unpaid claims are eligible for recovery.")
         for item in recovery_interventions:
             c_chk, c_body, c_btn = st.columns([0.35, 3.3, 0.85])
             with c_chk:
@@ -259,25 +273,26 @@ def render_recovery_lab() -> None:
                     f"""
                     <div class="ss-action-row" style="padding:0.65rem 0.9rem;">
                       <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:0.5rem;">
-                        <div><strong>{item.title}</strong> &nbsp;{badge_html('Confirmed' if badge_var == 'confirmed' else 'Estimated', badge_var)}</div>
+                        <div><strong>{escape(item.title)}</strong> &nbsp;{badge_html('Confirmed' if badge_var == 'confirmed' else 'Estimated', badge_var)}</div>
                         <div style="font-variant-numeric:tabular-nums;">
                           <strong>{format_usd(item.recoverable_cents)}</strong>
                           <span style="color:{MUTED_GRAPHITE}; font-size:0.8rem;"> · {item.effort_hours:.2f}h · {format_usd(item.recovery_per_hour_cents)}/hr</span>
                         </div>
                       </div>
                       <div style="font-size:0.79rem; color:{MUTED_GRAPHITE}; margin-top:0.2rem;">
-                        {item.selection_rationale} Affected: <span class="ss-mono">{', '.join(item.affected_record_ids[:6])}{'...' if len(item.affected_record_ids) > 6 else ''}</span>
+                        {escape(item.selection_rationale)} Affected: <span class="ss-mono">{escape(', '.join(item.affected_record_ids[:6]))}{'...' if len(item.affected_record_ids) > 6 else ''}</span>
                       </div>
                     </div>
                     """,
                     unsafe_allow_html=True,
                 )
             with c_btn:
-                st.markdown("<div style='height:0.55rem;'></div>", unsafe_allow_html=True)
                 if item.affected_order_ids and st.button("Inspect", key=f"lab_ins_{item.action_id}", width="stretch"):
-                    navigate_to("Investigate", order_id=item.affected_order_ids[0])
+                    navigate_to("Investigate", carrier="All", tier="All", exception_type="All", order_id=item.affected_order_ids[0])
 
     with tab_prev:
+        if not prevention_interventions:
+            st.info("No stalled shipments have separate prevention exposure.")
         st.caption("Future prevention interventions target active stalled shipments (>48h silent) and are reported separately from historical recovery.")
         for item in prevention_interventions:
             c_chk, c_body, c_btn = st.columns([0.35, 3.3, 0.85])
@@ -298,23 +313,22 @@ def render_recovery_lab() -> None:
                     f"""
                     <div class="ss-action-row" style="padding:0.65rem 0.9rem;">
                       <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:0.5rem;">
-                        <div><strong>{item.title}</strong> &nbsp;{badge_html('Future Prevention', 'sim')}</div>
+                        <div><strong>{escape(item.title)}</strong> &nbsp;{badge_html('Future Prevention', 'sim')}</div>
                         <div style="font-variant-numeric:tabular-nums;">
                           <strong>{format_usd(item.recoverable_cents)}</strong>
                           <span style="color:{MUTED_GRAPHITE}; font-size:0.8rem;"> · {item.effort_hours:.2f}h · {format_usd(item.recovery_per_hour_cents)}/hr</span>
                         </div>
                       </div>
                       <div style="font-size:0.79rem; color:{MUTED_GRAPHITE}; margin-top:0.2rem;">
-                        {item.selection_rationale} Affected: <span class="ss-mono">{', '.join(item.affected_record_ids)}</span>
+                        {escape(item.selection_rationale)} Affected: <span class="ss-mono">{escape(', '.join(item.affected_record_ids))}</span>
                       </div>
                     </div>
                     """,
                     unsafe_allow_html=True,
                 )
             with c_btn:
-                st.markdown("<div style='height:0.55rem;'></div>", unsafe_allow_html=True)
                 if item.affected_order_ids and st.button("Inspect", key=f"lab_prev_ins_{item.action_id}", width="stretch"):
-                    navigate_to("Investigate", order_id=item.affected_order_ids[0])
+                    navigate_to("Investigate", carrier="All", tier="All", exception_type="All", order_id=item.affected_order_ids[0])
 
     with tab_ledger:
         st.markdown("**Assumptions & Limitations**")
@@ -329,6 +343,7 @@ def render_recovery_lab() -> None:
                 "Carrier": c["carrier"],
                 "Category": c["claim_category"],
                 "Sub-type": c["sub_type"],
+                "Verified": format_usd(c["verified_cents"]),
                 "Exposure": format_usd(c["effective_cents"]),
                 "Est. Hours": f"{c['effort_hours']:.2f}",
                 "Attributed?": "Yes" if c["claim_id"] in sim["attributed_claim_ids"] else "No",

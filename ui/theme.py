@@ -2,7 +2,7 @@
 
 Light editorial fintech theme inspired by disciplined financial interfaces:
 warm paper ground, deep forest ink, signal lime highlights, hairline borders,
-editorial serif headings, and tabular financial numerals.
+compact sans-serif headings, and tabular financial numerals.
 """
 
 from __future__ import annotations
@@ -10,14 +10,14 @@ from __future__ import annotations
 import streamlit as st
 
 # Core palette tokens (shared with Plotly charts)
-BG_PAPER = "#F5F4EF"
-INK_FOREST = "#172B24"
+BG_PAPER = "#F7F9F8"
+INK_FOREST = "#123D33"
 SURFACE_WHITE = "#FFFFFF"
 ACCENT_LIME = "#C9F36B"
-GREEN_SECONDARY = "#49785B"
+GREEN_SECONDARY = "#216B57"
 RISK_RED = "#A34335"
-MUTED_GRAPHITE = "#68736D"
-BORDER_HAIRLINE = "#D9DDD5"
+MUTED_GRAPHITE = "#52645F"
+BORDER_HAIRLINE = "#DAE3DF"
 SOFT_SAGE = "#E8ECE5"
 SOFT_RED = "#F5E9E6"
 SOFT_LIME = "#F1FBE0"
@@ -25,10 +25,10 @@ SOFT_LIME = "#F1FBE0"
 WORDMARK_SVG = """
 <div class="ss-brand">
   <svg width="26" height="26" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-    <rect width="28" height="28" rx="4" fill="#172B24"/>
-    <path d="M7 9.5H17.5" stroke="#F5F4EF" stroke-width="2" stroke-linecap="square"/>
+    <rect width="28" height="28" rx="4" fill="#123D33"/>
+    <path d="M7 9.5H17.5" stroke="#F7F9F8" stroke-width="2" stroke-linecap="square"/>
     <path d="M10.5 14H21" stroke="#C9F36B" stroke-width="2" stroke-linecap="square"/>
-    <path d="M7 18.5H15.5" stroke="#F5F4EF" stroke-width="2" stroke-linecap="square"/>
+    <path d="M7 18.5H15.5" stroke="#F7F9F8" stroke-width="2" stroke-linecap="square"/>
     <rect x="19" y="17" width="3" height="3" fill="#C9F36B"/>
   </svg>
   <div class="ss-brand-text">
@@ -60,12 +60,11 @@ def inject_theme() -> None:
           #MainMenu {{ visibility: hidden; }}
           footer {{ visibility: hidden; }}
           header[data-testid="stHeader"] {{
-            background-color: rgba(245, 244, 239, 0.94);
-            border-bottom: 1px solid {BORDER_HAIRLINE};
+            background-color: transparent; height: 2.4rem;
           }}
           /* Main content width & rhythm */
-          .block-container {{
-            padding-top: 3.9rem;
+          [data-testid="stMainBlockContainer"] {{
+            padding: 2.75rem clamp(1.2rem, 3.4vw, 3.5rem) 3rem !important;
             padding-bottom: 3.5rem;
             max-width: 1320px;
             box-sizing: border-box;
@@ -101,7 +100,7 @@ def inject_theme() -> None:
           section[data-testid="stSidebar"] .stButton > button[data-testid="stBaseButton-primary"] {{
             background-color: {INK_FOREST};
             border: 1px solid {INK_FOREST};
-            color: #F5F4EF;
+            color: #F7F9F8;
             text-align: left;
             justify-content: flex-start;
             font-weight: 600;
@@ -121,21 +120,21 @@ def inject_theme() -> None:
             line-height: 1.1;
           }}
           .ss-brand-name {{
-            font-family: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+            font-family: "Segoe UI", Arial, sans-serif;
             font-size: 1.2rem;
             font-weight: 700;
             letter-spacing: -0.02em;
             color: {INK_FOREST};
           }}
           .ss-brand-sub {{
-            font-size: 0.68rem;
+            font-size: .74rem;
             text-transform: uppercase;
             letter-spacing: 0.09em;
             color: {MUTED_GRAPHITE};
             margin-top: 2px;
           }}
           .ss-nav-label {{
-            font-size: 0.68rem;
+            font-size: .74rem;
             text-transform: uppercase;
             letter-spacing: 0.09em;
             color: {MUTED_GRAPHITE};
@@ -153,16 +152,16 @@ def inject_theme() -> None:
 
           /* Editorial headings */
           .ss-eyebrow {{
-            font-size: 0.72rem;
+            font-size: .78rem;
             font-weight: 600;
             text-transform: uppercase;
             letter-spacing: 0.1em;
             color: {GREEN_SECONDARY};
             margin-bottom: 0.3rem;
           }}
-          .ss-page-title {{
-            font-family: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
-            font-size: 2.05rem;
+          [data-testid="stMarkdownContainer"] h1.ss-page-title {{
+            font-family: "Segoe UI", Arial, sans-serif;
+            font-size: 1.85rem; padding: 0;
             font-weight: 600;
             letter-spacing: -0.025em;
             line-height: 1.15;
@@ -172,12 +171,12 @@ def inject_theme() -> None:
           .ss-page-subtitle {{
             font-size: 0.94rem;
             color: {MUTED_GRAPHITE};
-            margin: 0 0 1.2rem 0;
+            margin: 0 0 .3rem 0;
             max-width: 720px;
             line-height: 1.45;
           }}
           .ss-section-head {{
-            font-family: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+            font-family: "Segoe UI", Arial, sans-serif;
             font-size: 1.22rem;
             font-weight: 600;
             letter-spacing: -0.015em;
@@ -193,7 +192,7 @@ def inject_theme() -> None:
           /* Hero forest card */
           .ss-hero {{
             background-color: {INK_FOREST};
-            color: #F5F4EF;
+            color: #F7F9F8;
             border: 1px solid {INK_FOREST};
             border-radius: 6px;
             padding: 1.45rem 1.65rem;
@@ -203,7 +202,7 @@ def inject_theme() -> None:
             justify-content: space-between;
           }}
           .ss-hero-eyebrow {{
-            font-size: 0.7rem;
+            font-size: .78rem;
             font-weight: 600;
             text-transform: uppercase;
             letter-spacing: 0.12em;
@@ -211,7 +210,7 @@ def inject_theme() -> None:
             margin-bottom: 0.4rem;
           }}
           .ss-hero-value {{
-            font-family: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+            font-family: "Segoe UI", Arial, sans-serif;
             font-size: 2.95rem;
             font-weight: 600;
             line-height: 1.05;
@@ -235,7 +234,7 @@ def inject_theme() -> None:
             min-height: 215px;
           }}
           .ss-card-muted {{
-            background-color: #EFECE5;
+            background-color: #EDF2EF;
             border: 1px solid {BORDER_HAIRLINE};
             border-radius: 6px;
             padding: 0.95rem 1.15rem;
@@ -248,7 +247,7 @@ def inject_theme() -> None:
             margin-bottom: 0.35rem;
           }}
           .ss-kpi-label {{
-            font-size: 0.72rem;
+            font-size: .78rem;
             font-weight: 600;
             text-transform: uppercase;
             letter-spacing: 0.08em;
@@ -256,7 +255,7 @@ def inject_theme() -> None:
             margin-bottom: 0.35rem;
           }}
           .ss-kpi-value {{
-            font-family: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+            font-family: "Segoe UI", Arial, sans-serif;
             font-size: 1.75rem;
             font-weight: 600;
             color: {INK_FOREST};
@@ -276,7 +275,7 @@ def inject_theme() -> None:
           /* Badges */
           .ss-badge {{
             display: inline-block;
-            font-size: 0.67rem;
+            font-size: .74rem;
             font-weight: 600;
             text-transform: uppercase;
             letter-spacing: 0.07em;
@@ -324,7 +323,7 @@ def inject_theme() -> None:
             border-left-color: {RISK_RED};
           }}
           .ss-passport-title {{
-            font-family: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+            font-family: "Segoe UI", Arial, sans-serif;
             font-size: 1.02rem;
             font-weight: 600;
             color: {INK_FOREST};
@@ -344,7 +343,7 @@ def inject_theme() -> None:
             margin-bottom: 0.4rem;
           }}
           .ss-action-rank {{
-            font-family: Georgia, serif;
+            font-family: inherit;
             font-size: 0.95rem;
             font-weight: 700;
             color: {GREEN_SECONDARY};
@@ -370,7 +369,7 @@ def inject_theme() -> None:
           .stButton > button[kind="primary"] {{
             background-color: {INK_FOREST};
             border-color: {INK_FOREST};
-            color: #F5F4EF;
+            color: #F7F9F8;
           }}
           .stButton > button[kind="primary"]:hover {{
             background-color: #244036;
@@ -394,7 +393,7 @@ def inject_theme() -> None:
           .ss-divider {{
             height: 1px;
             background-color: {BORDER_HAIRLINE};
-            margin: 1.25rem 0 1.15rem 0;
+            margin: .2rem 0;
           }}
 
           /* Compact dataframe styling */
@@ -406,10 +405,10 @@ def inject_theme() -> None:
           }}
 
           .ss-hero-metric-label {{
-            font-size: 0.66rem;
+            font-size: .76rem;
             text-transform: uppercase;
             letter-spacing: 0.08em;
-            color: rgba(245, 244, 239, 0.68);
+            color: #D5E8E2;
           }}
           .ss-hero-metric-val {{
             font-size: 1.02rem;
@@ -463,7 +462,7 @@ def inject_theme() -> None:
           }}
           .ss-mini-table th {{
             text-align: left;
-            font-size: 0.67rem;
+            font-size: .74rem;
             text-transform: uppercase;
             letter-spacing: 0.07em;
             color: {MUTED_GRAPHITE};
@@ -498,12 +497,102 @@ def inject_theme() -> None:
           }}
           /* Restrained Streamlit alerts */
           div[data-testid="stAlert"] {{
-            background-color: #EFECE5;
+            background-color: #EDF2EF;
             border: 1px solid {BORDER_HAIRLINE};
             color: {INK_FOREST};
             border-radius: 5px;
           }}
 
+          [data-testid="stSidebar"] [data-testid="stVerticalBlock"] {{gap:.3rem}}
+          [data-testid="stSidebar"] button[data-testid^="stBaseButton-"] {{
+            justify-content:flex-start; gap:.7rem; padding:.65rem .85rem;
+            border:0; background:transparent; color:#435550; border-radius:6px;
+          }}
+          [data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] {{
+            background:#DDEFE7; color:#104D3C; box-shadow:inset 3px 0 #176950;
+          }}
+          [data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] p {{font-weight:650}}
+          [data-testid="stSidebar"] button[data-testid^="stBaseButton-"]:hover {{background:#EAF3EE}}
+          [data-testid="stSidebar"] .ss-nav-label {{margin-top:1.2rem}}
+          [data-testid="stSidebarUserContent"] {{padding:0}}
+          [data-testid="stSidebar"] button[data-testid^="stBaseButton-"]>div,
+          [data-testid="stSidebar"] button span[data-has-shortcut] {{width:100%;justify-content:flex-start!important;gap:.8rem}}
+          [data-testid="stSidebar"] .ss-brand {{margin-bottom:.25rem}}
+          [data-testid="stSidebar"] .ss-nav-label {{margin-bottom:.6rem}}
+          [data-testid="stMarkdownContainer"] .ss-page-subtitle {{margin-bottom:1rem}}
+          [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.ss-kpi-card) {{align-items:stretch}}
+          @media(max-width:760px) {{
+            [data-testid="stHorizontalBlock"]:has(.st-key-overview_carrier),
+            [data-testid="stHorizontalBlock"]:has(.ss-kpi-card) {{
+              display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));gap:.65rem!important;
+            }}
+            [data-testid="stHorizontalBlock"]:has(.ss-kpi-card)>[data-testid="stColumn"],
+            [data-testid="stHorizontalBlock"]:has(.st-key-overview_carrier)>[data-testid="stColumn"] {{
+              width:100%!important;min-width:0!important;
+            }}
+            [data-testid="stMain"] .ss-kpi-card {{min-height:118px}}
+            .ss-kpi-card .ss-kpi-label {{font-size:.8rem}}
+            .ss-kpi-card .ss-kpi-value {{font-size:1.2rem}}
+            .ss-kpi-card .ss-kpi-sub {{font-size:.78rem}}
+          }}
+          [data-testid="stMain"] [data-testid="stVerticalBlock"] {{gap:.8rem}}
+          [data-testid="stMain"] [data-testid="stColumn"] [data-testid="stVerticalBlock"] {{gap:.45rem}}
+          [data-testid="stMain"] button:focus-visible, [data-testid="stSidebar"] button:focus-visible {{
+            outline:3px solid #14765E; outline-offset:2px;
+          }}
+          .ss-kpi-card,.ss-hero,.ss-passport,.ss-action-row,.ss-ledger-panel,.ss-filter-bar {{
+            overflow-wrap:anywhere; font-variant-numeric:tabular-nums;
+          }}
+          .ss-kpi-card {{min-height:126px; margin:0; padding:1rem}}
+          .ss-kpi-label,.ss-hero-metric-label {{text-transform:none;letter-spacing:.005em;font-size:.86rem}}
+          .ss-kpi-value {{font-size:clamp(1.35rem,2vw,1.8rem);letter-spacing:-.035em}}
+          .ss-kpi-sub,.ss-section-note,.ss-kv-key,.ss-kv-val,.ss-mini-table td {{font-size:.85rem}}
+          .ss-mini-table {{table-layout:fixed;}}
+          .ss-mini-table td,.ss-mini-table th {{overflow-wrap:anywhere}}
+          .ss-section-head {{font-size:1.13rem; font-weight:650}}
+          .ss-section-note {{margin-bottom:.2rem}}
+          .ss-hero-split {{grid-template-columns:repeat(auto-fit,minmax(115px,1fr))}}
+          .ss-summary {{display:grid;grid-template-columns:repeat(4,1fr);padding:1.15rem 0;
+            color:white;background:#123D33;border-radius:7px; font-variant-numeric:tabular-nums}}
+          .ss-summary>div {{padding:0 1.4rem;border-left:1px solid #497066}}
+          .ss-summary>div:first-child {{border:0}}
+          .ss-summary span,.ss-summary small {{color:#D7E8E3;display:block; font-size:.84rem}}
+          .ss-summary small {{font-size:.78rem}}
+          .ss-summary strong {{display:block;font-size:clamp(1.26rem,1.8vw,1.68rem);letter-spacing:-.025em;margin:.15rem 0}}
+          .ss-summary>div:last-child strong {{color:#C9F36B}}
+          .ss-breakdown {{background:white;border:1px solid {BORDER_HAIRLINE};padding:1.1rem 1.3rem;border-radius:7px}}
+          .ss-breakdown h3 {{font:600 1.05rem "Segoe UI",sans-serif;margin:0;padding:0}}
+          .ss-bar-head,.ss-priority {{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap;
+              font-variant-numeric:tabular-nums;font-size:.9rem;overflow-wrap:anywhere}}
+          .ss-bar {{height:7px;background:#EDF1EF;display:flex;margin:.35rem 0 .8rem;border-radius:2px;overflow:hidden}}
+          .ss-bar:last-child {{margin-bottom:.1rem}}
+          .ss-key {{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:.35rem}}
+          .ss-confirmed {{background:#176C55}} .ss-estimate {{background:#CF8F36}}
+          .ss-legend {{font-size:.8rem;color:{MUTED_GRAPHITE};margin:.55rem 0 .9rem}}
+          .ss-priority {{background:white;border:1px solid {BORDER_HAIRLINE};padding:.75rem 1rem;border-radius:5px}}
+          .ss-priority small {{display:block;color:{MUTED_GRAPHITE};font-size:.82rem}}
+          [data-testid="stTabs"] [role="tablist"] {{overflow-x:auto;gap:1rem}}
+          @media(min-width:1050px) {{
+            section[data-testid="stSidebar"][data-collapsed="false"] {{width:244px!important;min-width:244px!important;max-width:244px!important}}
+          }}
+          @media(max-width:1100px) {{
+            .ss-summary {{grid-template-columns:repeat(2,1fr);row-gap:1rem}}
+            .ss-summary>div:nth-child(3) {{border:0}}
+            .ss-kpi-card {{padding:.75rem}}
+          }}
+          @media(max-width:760px) {{
+            [data-testid="stMainBlockContainer"] {{padding:3.4rem 1rem 2rem!important}}
+            .ss-summary>div {{padding:0 .8rem}}
+            .ss-summary strong {{font-size:1.18rem}}
+            .ss-summary span,.ss-summary small {{font-size:.78rem}}
+            .ss-kpi-card {{min-height:auto}}
+            .ss-hero {{padding:1rem}}
+            .ss-hero-metric-val {{white-space:normal}}
+            .ss-hero-split {{grid-template-columns:repeat(2,minmax(0,1fr))}}
+            .ss-breakdown {{padding:1rem}}
+            [data-testid="stMarkdownContainer"] h1.ss-page-title {{font-size:1.55rem}}
+          }}
+          [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {{color:{MUTED_GRAPHITE};opacity:1}}
           /* Responsive adjustments */
           @media (max-width: 900px) {{
             .block-container {{
@@ -519,7 +608,7 @@ def inject_theme() -> None:
             .ss-hero-value {{
               font-size: 2.2rem;
             }}
-            .ss-page-title {{
+            [data-testid="stMarkdownContainer"] h1.ss-page-title {{
               font-size: 1.55rem;
             }}
             .ss-card, .ss-hero {{

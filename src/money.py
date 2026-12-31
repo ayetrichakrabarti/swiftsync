@@ -18,30 +18,20 @@ class MoneyParseError(ValueError):
 
 def _parse_number_string(raw: str) -> Decimal:
     """Parse a numeric string that may include thousands separators or EU decimals."""
-    text = raw.strip().replace(" ", "")
-    if not text:
-        raise MoneyParseError("Empty monetary amount")
-
-    # Reject characters other than digits, sign, comma, or dot
-    if not re.fullmatch(r"[+-]?[\d.,]+", text):
-        raise MoneyParseError(f"Unrecognized numeric format: '{raw}'")
-
-    if "," in text and "." in text:
-        # Whichever appears last is the decimal separator
-        if text.rfind(",") > text.rfind("."):
-            # Example: 1.250,50 -> 1250.50
-            text = text.replace(".", "").replace(",", ".")
-        else:
-            # Example: 1,250.50 -> 1250.50
-            text = text.replace(",", "")
-    elif "," in text:
-        parts = text.split(",")
-        if len(parts) == 2 and len(parts[1]) in (1, 2):
-            # Example: 320,50 -> 320.50
-            text = text.replace(",", ".")
-        else:
-            # Example: 1,250 -> 1250
-            text = text.replace(",", "")
+    text = raw.strip()
+    # A single separator followed by three digits has two possible scales.
+    if re.fullmatch(r"[+-]?\d+[,.]\d{3}", text):
+        raise MoneyParseError(f"Ambiguous monetary scale: '{raw}'")
+    if re.fullmatch(r"[+-]?\d+(?:[.,]\d{1,2})?", text):
+        text = text.replace(",", ".")
+    elif re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?", text):
+        text = text.replace(",", "")
+    elif re.fullmatch(r"[+-]?\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?", text):
+        text = text.replace(".", "").replace(",", ".")
+    elif re.fullmatch(r"[+-]?\d{1,3}(?: \d{3})+(?:[.,]\d{1,2})?", text):
+        text = text.replace(" ", "").replace(",", ".")
+    else:
+        raise MoneyParseError(f"Invalid monetary grouping or precision: '{raw}'")
 
     try:
         return Decimal(text)
@@ -126,6 +116,8 @@ def parse_money_to_cents(
         raise MoneyParseError(f"Missing currency for amount '{raw_amount}'")
 
     amount_dec = _parse_number_string(numeric_part)
+    if abs(amount_dec) > Decimal("92233720368547758.07"):
+        raise MoneyParseError("Amount exceeds SQLite integer cents range")
 
     if amount_dec < 0 and not allow_negative:
         raise MoneyParseError(f"Negative monetary amount not allowed: '{raw_amount}'")
@@ -133,6 +125,8 @@ def parse_money_to_cents(
         raise MoneyParseError(f"Zero monetary amount not allowed: '{raw_amount}'")
 
     cents = int((amount_dec * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    if not cents and not allow_zero:
+        raise MoneyParseError("Amount rounds to zero")
     return cents, final_currency
 
 
@@ -141,6 +135,8 @@ def convert_cents_to_usd(amount_cents: int, currency: str) -> int:
     code = normalize_currency(currency)
     rate = FX_RATES_TO_USD[code]
     usd_cents = (Decimal(amount_cents) * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    if abs(usd_cents) > 2**63 - 1:
+        raise MoneyParseError("Converted amount exceeds SQLite integer cents range")
     return int(usd_cents)
 
 

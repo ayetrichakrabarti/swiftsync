@@ -11,6 +11,7 @@ import csv
 import json
 import shutil
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,27 @@ WORKFLOW_ACTIONS: dict[str, str] = {
     "Mark Recovery Verified": "RECOVERY_VERIFIED",
     "Reopen": "OPEN",
 }
+
+_TRANSITIONS = {
+    "OPEN": ("Approve Dispute", "Escalate", "Mark Resolved", "Mark Recovery Verified"),
+    "ESCALATED": ("Approve Dispute", "Mark Resolved", "Mark Recovery Verified", "Reopen"),
+    "DISPUTE_APPROVED": ("Escalate", "Mark Resolved", "Mark Recovery Verified", "Reopen"),
+    "RESOLVED": ("Reopen",),
+    "RECOVERY_VERIFIED": ("Mark Recovery Verified",),
+}
+
+
+def allowed_actions(exception):
+    """Use the same transitions for the UI and the locked database row."""
+    actions = list(_TRANSITIONS[exception["state"]])
+    if not exception["eligible_cents"]:
+        actions = [a for a in actions if a not in ("Approve Dispute", "Mark Recovery Verified")]
+    return actions
+
+
+def _utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
 
 # Known renamed-column mapping for dirty ERP feeds
 RENAMED_ERP_COLUMN_MAP: dict[str, str] = {
@@ -113,7 +135,6 @@ def apply_workflow_action(
     actor: str = "Operations Analyst",
     note: str = "",
     verified_recovery_cents: int = 0,
-    timestamp: str = REPORTING_DATE_ISO,
 ) -> dict[str, Any]:
     """Apply an operational action and append an immutable entry to action_audit_log."""
     if action not in WORKFLOW_ACTIONS:
@@ -121,22 +142,42 @@ def apply_workflow_action(
 
     new_state = WORKFLOW_ACTIONS[action]
     # Strictly enforce that only Mark Recovery Verified can record recovered cash.
-    recorded_cents = max(0, int(verified_recovery_cents)) if new_state == "RECOVERY_VERIFIED" else 0
+    if not actor.strip():
+        raise ValueError("Enter the operator responsible for this action.")
+    note = note.strip()
+    recorded_cents = 0
 
     init_db(db_path)
     with get_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         exc_exists = conn.execute(
-            "SELECT 1 FROM exceptions WHERE exception_id = ?",
+            "SELECT * FROM financial_ledger WHERE exception_id = ?",
             (exception_id,),
         ).fetchone()
         if not exc_exists:
             raise ValueError(f"Exception '{exception_id}' does not exist.")
 
-        prev_row = conn.execute(
-            "SELECT workflow_state FROM exception_workflow WHERE exception_id = ?",
-            (exception_id,),
-        ).fetchone()
-        previous_state = prev_row["workflow_state"] if prev_row else "OPEN"
+        previous_state = exc_exists["state"]
+        if action not in allowed_actions(exc_exists):
+            raise ValueError(f"Cannot use {action} from {previous_state}. Refresh the exception and check its balance.")
+        if new_state in ("DISPUTE_APPROVED", "RECOVERY_VERIFIED") and not note:
+            raise ValueError("Enter a dispute reference or receipt evidence before recording this action.")
+        timestamp = _utc_now()
+        delta = 0
+        if new_state == "RECOVERY_VERIFIED":
+            # Entries are cumulative, not incremental receipts. Serialize concurrent edits.
+            previous = exc_exists["paid_cents"]
+            if (type(verified_recovery_cents) is not int
+                    or not previous < verified_recovery_cents <= previous + exc_exists["eligible_cents"]):
+                raise ValueError("Cumulative verified cents must increase and cannot exceed eligible confirmed exposure.")
+            refs = conn.execute(
+                """SELECT note FROM action_audit_log
+                   WHERE exception_id=? AND new_state='RECOVERY_VERIFIED'""", (exception_id,)
+            )
+            if any(" ".join(r["note"].casefold().split()) == " ".join(note.casefold().split()) for r in refs):
+                raise ValueError("This receipt reference was already recorded for this exception.")
+            recorded_cents = verified_recovery_cents
+            delta = recorded_cents - previous
 
         conn.execute(
             """
@@ -154,10 +195,11 @@ def apply_workflow_action(
             """
             INSERT INTO action_audit_log (
                 exception_id, action, previous_state, new_state,
-                verified_recovery_cents, actor, note, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                verified_recovery_cents, actor, note, created_at, exception_snapshot, receipt_delta_cents
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (exception_id, action, previous_state, new_state, recorded_cents, actor.strip() or "Operations Analyst", note.strip(), timestamp),
+            (exception_id, action, previous_state, new_state, recorded_cents, actor.strip(),
+             note, timestamp, json.dumps(dict(exc_exists), sort_keys=True), delta),
         )
         conn.commit()
 
@@ -252,139 +294,101 @@ def suggest_quarantine_correction(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _ingest_edit(source, payload, conn, timestamp):
+    """Run a single edited object through the same readers as a batch."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "replay"
+        if source == "TRACKING":
+            path.write_text(json.dumps([payload]), encoding="utf8")
+            return ingest_tracking_events(path, conn, timestamp)
+        with path.open("w", newline="", encoding="utf8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(payload))
+            writer.writeheader()
+            writer.writerow(payload)
+        loader = ingest_erp_orders if source == "ERP" else ingest_carrier_invoices
+        return loader(path, conn, timestamp)
+
+
 def replay_quarantined_record(
     quarantine_id: int,
     edited_payload: Any,
     db_path: Path | str = DEFAULT_DB_PATH,
-    timestamp: str = REPORTING_DATE_ISO,
 ) -> dict[str, Any]:
-    """Replay a human-corrected quarantined record through the real ingestion engine."""
+    """Serialize attempts. A savepoint discards failed ingestion but retains the attempt audit."""
     init_db(db_path)
-    with get_connection(db_path) as conn:
-        q_row = conn.execute(
-            "SELECT * FROM quarantine_records WHERE quarantine_id = ?",
-            (quarantine_id,),
-        ).fetchone()
-        if not q_row:
-            return {"success": False, "outcome": "NOT_FOUND", "detail": f"Quarantine ID {quarantine_id} not found."}
-        q_rec = dict(q_row)
-
-    source = q_rec["source_system"]
     edited_json = json.dumps(edited_payload, sort_keys=True, ensure_ascii=False)
-
-    # First run real ingestion against an isolated copy so failed/typo edits
-    # never pollute quarantine_records with extra rows while still reporting exact errors.
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        sandbox_db = tmp_path / "replay_check.db"
-        shutil.copy2(db_path, sandbox_db)
-
-        def _run_source_ingest(target_db: Path) -> dict[str, Any]:
-            if source == "ERP":
-                if not isinstance(edited_payload, dict):
-                    return {"inserted_records": 0, "duplicate_skipped": 0, "quarantined_records": 1}
-                csv_file = tmp_path / "replay_erp.csv"
-                with csv_file.open("w", newline="", encoding="utf-8") as fh:
-                    w = csv.DictWriter(fh, fieldnames=list(edited_payload.keys()))
-                    w.writeheader()
-                    w.writerow(edited_payload)
-                return ingest_erp_orders(csv_file, db_path=target_db, ingested_at=timestamp)
-            if source == "TRACKING":
-                json_file = tmp_path / "replay_tracking.json"
-                json_file.write_text(json.dumps([edited_payload]), encoding="utf-8")
-                return ingest_tracking_events(json_file, db_path=target_db, ingested_at=timestamp)
-            if source == "INVOICE":
-                if not isinstance(edited_payload, dict):
-                    return {"inserted_records": 0, "duplicate_skipped": 0, "quarantined_records": 1}
-                csv_file = tmp_path / "replay_invoice.csv"
-                with csv_file.open("w", newline="", encoding="utf-8") as fh:
-                    w = csv.DictWriter(fh, fieldnames=list(edited_payload.keys()))
-                    w.writeheader()
-                    w.writerow(edited_payload)
-                return ingest_carrier_invoices(csv_file, db_path=target_db, ingested_at=timestamp)
-            return {"inserted_records": 0, "duplicate_skipped": 0, "quarantined_records": 1}
-
-        if source not in ("ERP", "TRACKING", "INVOICE"):
-            return {"success": False, "outcome": "UNKNOWN_SOURCE", "detail": f"Unsupported source: {source}"}
-
-        # Also check if unmodified payload matches the existing quarantine row exactly
-        unchanged = edited_json == q_rec["raw_payload"]
-        check_stats = _run_source_ingest(sandbox_db)
-        if unchanged and check_stats["inserted_records"] == 0:
-            err_detail = f"Unchanged payload still invalid: {q_rec['error_reason']}"
-            outcome = "REPLAY_FAILED_VALIDATION"
-            with get_connection(db_path) as conn:
-                conn.execute(
-                    """
-                    INSERT INTO quarantine_audit_log (
-                        quarantine_id, source_system, original_payload, edited_payload, outcome, detail, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (quarantine_id, source, q_rec["raw_payload"], edited_json, outcome, err_detail, timestamp),
-                )
-                conn.commit()
-            return {"success": False, "outcome": outcome, "detail": err_detail, "stats": check_stats}
-
-        if check_stats["inserted_records"] == 1:
-            real_stats = _run_source_ingest(Path(db_path))
-            if real_stats["inserted_records"] == 1:
-                outcome = "REPLAY_INSERTED"
-                detail = f"Record validated, inserted into {source}, and reconciliation re-run."
-                with get_connection(db_path) as conn:
-                    conn.execute("DELETE FROM quarantine_records WHERE quarantine_id = ?", (quarantine_id,))
-                    conn.execute(
-                        """
-                        INSERT INTO quarantine_audit_log (
-                            quarantine_id, source_system, original_payload, edited_payload, outcome, detail, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (quarantine_id, source, q_rec["raw_payload"], edited_json, outcome, detail, timestamp),
-                    )
-                    conn.commit()
-                run_reconciliation(db_path=db_path)
-                return {"success": True, "outcome": outcome, "detail": detail, "stats": real_stats}
-            stats = real_stats
-        else:
-            stats = check_stats
-            # Capture exact failure reason produced inside the sandbox copy
-            if stats["quarantined_records"] >= 1:
-                with get_connection(sandbox_db) as sconn:
-                    latest_q = sconn.execute(
-                        "SELECT error_reason FROM quarantine_records ORDER BY quarantine_id DESC LIMIT 1"
-                    ).fetchone()
-                    exact_err = latest_q["error_reason"] if latest_q else "Validation failed"
-            else:
-                exact_err = None
-
-    if stats["duplicate_skipped"] >= 1 and stats["quarantined_records"] == 0:
-        outcome = "REPLAY_DUPLICATE_SKIPPED"
-        detail = "Corrected record already exists in the clean table; no duplicate inserted."
-        with get_connection(db_path) as conn:
-            conn.execute(
-                """
-                INSERT INTO quarantine_audit_log (
-                    quarantine_id, source_system, original_payload, edited_payload, outcome, detail, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (quarantine_id, source, q_rec["raw_payload"], edited_json, outcome, detail, timestamp),
-            )
-            conn.commit()
-        return {"success": False, "outcome": outcome, "detail": detail, "stats": stats}
-
-    # Still invalid — log attempt and keep original quarantine row intact
-    outcome = "REPLAY_FAILED_VALIDATION"
-    detail = f"Edited payload failed validation ({exact_err}); original quarantine entry remains untouched."
+    edited_json = edited_json.encode("utf8", "backslashreplace").decode("utf8")
     with get_connection(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        timestamp = _utc_now()
+        row = conn.execute("SELECT * FROM quarantine_records WHERE quarantine_id=?",
+                           (quarantine_id,)).fetchone()
+        stats = {}
+        if row is None:
+            prior = conn.execute(
+                """SELECT * FROM quarantine_audit_log
+                   WHERE quarantine_id=? AND outcome='REPLAY_INSERTED' LIMIT 1""",
+                (quarantine_id,),
+            ).fetchone()
+            if not prior:
+                return {"success": False, "outcome": "NOT_FOUND", "status": "rejected",
+                        "detail": f"Quarantine record {quarantine_id} does not exist."}
+            source, original = prior["source_system"], prior["original_payload"]
+            status = "duplicate" if prior["edited_payload"] == edited_json else "rejected"
+            detail = "This record was already repaired. No further changes were applied."
+        else:
+            source, original = row["source_system"], row["raw_payload"]
+            if edited_json == original:
+                status, detail = "unchanged", f"No edits detected. {row['error_reason']}"
+            elif source not in ("ERP", "INVOICE", "TRACKING"):
+                status, detail = "rejected", f"Unsupported source {source}."
+            elif not isinstance(edited_payload, dict) or not edited_payload:
+                status, detail = "rejected", "Enter one nonempty JSON object."
+            elif source != "TRACKING" and any(isinstance(v, (dict, list)) for v in edited_payload.values()):
+                status, detail = "rejected", "CSV fields must contain individual values."
+            else:
+                conn.execute("SAVEPOINT repair")
+                stats = _ingest_edit(source, edited_payload, conn, timestamp)
+                if stats["inserted_records"] == stats["total_input_records"] == 1:
+                    conn.execute("DELETE FROM quarantine_records WHERE quarantine_id=?", (quarantine_id,))
+                    run_reconciliation(db_path=conn, calculated_at=timestamp)
+                    # A new scan or earlier invoice can change a previously paid exception.
+                    conflict = conn.execute("""
+                        SELECT w.exception_id FROM exception_workflow w
+                        LEFT JOIN exceptions e USING (exception_id)
+                        WHERE w.verified_recovery_cents > COALESCE(e.dedup_confirmed_cents, 0)
+                        LIMIT 1
+                    """).fetchone()
+                    if conflict:
+                        conn.execute("ROLLBACK TO repair")
+                        status = "rejected"
+                        detail = f"Review verified receipts for {conflict[0]} before changing its exposure."
+                    else:
+                        status, detail = "repaired", f"Inserted one {source} record and updated reconciliation."
+                else:
+                    error = stats.get("validation_error")
+                    if not error and stats["quarantined_records"]:
+                        error = conn.execute(
+                            "SELECT error_reason FROM quarantine_records ORDER BY quarantine_id DESC LIMIT 1"
+                        ).fetchone()[0]
+                    conn.execute("ROLLBACK TO repair")
+                    if not error and stats["duplicate_skipped"] == stats["total_input_records"] == 1:
+                        status, detail = "duplicate", "Identical record already exists. Original remains in the queue."
+                    else:
+                        status, detail = "rejected", error or "Expected exactly one valid record."
+                conn.execute("RELEASE repair")
+
+        outcome = {"repaired": "REPLAY_INSERTED", "duplicate": "REPLAY_DUPLICATE_SKIPPED",
+                   "unchanged": "REPLAY_FAILED_VALIDATION", "rejected": "REPLAY_FAILED_VALIDATION"}[status]
         conn.execute(
-            """
-            INSERT INTO quarantine_audit_log (
-                quarantine_id, source_system, original_payload, edited_payload, outcome, detail, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (quarantine_id, source, q_rec["raw_payload"], edited_json, outcome, detail, timestamp),
+            """INSERT INTO quarantine_audit_log
+               (quarantine_id, source_system, original_payload, edited_payload, outcome, replay_status, detail, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (quarantine_id, source, original, edited_json, outcome, status, detail, timestamp),
         )
         conn.commit()
-    return {"success": False, "outcome": outcome, "detail": detail, "stats": stats}
+        return {"success": status == "repaired", "outcome": outcome, "status": status,
+                "detail": detail, "stats": stats}
 
 
 def normalize_renamed_erp_csv(

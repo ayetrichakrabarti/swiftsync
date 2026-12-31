@@ -75,3 +75,17 @@ def to_iso_utc(dt: datetime) -> str:
 def parse_to_iso_utc(raw_value: object) -> str:
     """Parse a raw timestamp string and return normalized UTC ISO-8601 format."""
     return to_iso_utc(parse_timestamp_utc(raw_value))
+
+
+def parse_promise(raw: str) -> str:
+    """A calendar-day promise expires at the final UTC second of that day."""
+    value = parse_timestamp_utc(raw)
+    calendar_formats = [fmt for fmt in _EXPLICIT_FORMATS if "%H" not in fmt and "%I" not in fmt]
+    for fmt in calendar_formats:
+        try:
+            datetime.strptime(raw.strip(), fmt)
+        except ValueError:
+            continue
+        value = value.replace(hour=23, minute=59, second=59)
+        break
+    return to_iso_utc(value)

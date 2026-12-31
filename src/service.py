@@ -12,33 +12,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from src.config import DEFAULT_DB_PATH, ERP_RAW_FILE, INVOICES_RAW_FILE, REPORTING_DATE_ISO, TRACKING_RAW_FILE
+from src.config import DEFAULT_DB_PATH, FX_RATES_TO_USD, ERP_RAW_FILE, INVOICES_RAW_FILE, REPORTING_DATE_ISO, TRACKING_RAW_FILE
 from src.database import get_connection, init_db
 from src.diagnosis import generate_diagnosis_bundle
 from src.generate_data import generate_datasets
 from src.ingestion import ingest_all
 from src.money import format_usd
-from src.reconciliation import get_reconciliation_summary, run_reconciliation
-
-
-def _build_exception_where(
-    carrier: str | None = None,
-    customer_tier: str | None = None,
-    exception_type: str | None = None,
-) -> tuple[str, list[Any]]:
-    clauses: list[str] = []
-    params: list[Any] = []
-    if carrier and carrier != "All":
-        clauses.append("carrier = ?")
-        params.append(carrier)
-    if customer_tier and customer_tier != "All":
-        clauses.append("customer_tier = ?")
-        params.append(customer_tier)
-    if exception_type and exception_type != "All":
-        clauses.append("exception_type = ?")
-        params.append(exception_type)
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    return where, params
+from src.reconciliation import _build_exception_where, get_reconciliation_summary, run_reconciliation
 
 
 def get_filter_options(db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, list[str]]:
@@ -81,12 +61,14 @@ def get_kpi_summary(
             f"""
             SELECT
                 COUNT(*) AS exception_count,
+                COALESCE(SUM(paid_cents), 0) AS verified_cents,
+                COALESCE(SUM(eligible_cents), 0) AS potential_recovery_cents,
                 COALESCE(SUM(dedup_confirmed_cents), 0) AS confirmed_cents,
                 COALESCE(SUM(dedup_estimated_cents), 0) AS estimated_cents,
                 COALESCE(SUM(CASE WHEN exception_type = 'BILLING_OVERCHARGE' THEN confirmed_cents ELSE 0 END), 0) AS billing_overcharges_cents,
                 COALESCE(SUM(CASE WHEN exception_type = 'BILLING_OVERCHARGE' THEN 1 ELSE 0 END), 0) AS billing_overcharges_count,
                 COALESCE(SUM(CASE WHEN exception_type = 'SLA_BREACH' THEN 1 ELSE 0 END), 0) AS sla_breach_count
-            FROM exceptions
+            FROM financial_ledger
             {where}
             """,
             params,
@@ -113,6 +95,9 @@ def get_kpi_summary(
     sla_count = int(row["sla_breach_count"])
     return {
         "total_at_risk_cents": confirmed + estimated,
+        "verified_cents": int(row["verified_cents"]),
+        "potential_recovery_cents": int(row["potential_recovery_cents"]),
+        "outstanding_cents": confirmed + estimated - row["verified_cents"],
         "confirmed_cents": confirmed,
         "estimated_cents": estimated,
         "exception_count": int(row["exception_count"]),
@@ -137,7 +122,7 @@ def get_exceptions(
         rows = conn.execute(
             f"""
             SELECT *
-            FROM exceptions
+            FROM financial_ledger
             {where}
             ORDER BY (dedup_confirmed_cents + dedup_estimated_cents) DESC,
                      dedup_confirmed_cents DESC,
@@ -256,7 +241,7 @@ def get_ingestion_history(db_path: Path | str = DEFAULT_DB_PATH) -> list[dict[st
 
 def get_table_counts(db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, int]:
     """Return row counts for core SQLite tables."""
-    tables = ("erp_orders", "tracking_events", "carrier_invoices", "quarantine_records", "exceptions")
+    tables = ("erp_orders", "tracking_events", "carrier_invoices", "customer_refund_claims", "quarantine_records", "exceptions")
     counts: dict[str, int] = {}
     with get_connection(db_path) as conn:
         for table in tables:
@@ -274,12 +259,30 @@ def ensure_demo_database(db_path: Path | str = DEFAULT_DB_PATH) -> None:
     path = Path(db_path)
     init_db(path)
     with get_connection(path) as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
         order_count = int(conn.execute("SELECT COUNT(*) FROM erp_orders").fetchone()[0])
     if order_count == 0:
         if not (ERP_RAW_FILE.exists() and TRACKING_RAW_FILE.exists() and INVOICES_RAW_FILE.exists()):
             generate_datasets()
         ingest_all(db_path=path)
+    if not order_count or version < 1:
         run_reconciliation(db_path=path)
+
+
+def get_refund_claims(db_path=DEFAULT_DB_PATH, order_id=None):
+    """Unverified customer requests remain separate from carrier billing and SLA liabilities."""
+    sql = """
+        SELECT c.*, o.customer_id AS erp_customer_id, o.carrier, o.customer_tier,
+               CASE WHEN o.order_id IS NULL THEN 'Unknown order'
+                    WHEN c.customer_id IS NULL THEN 'Customer not supplied'
+                    WHEN c.customer_id != o.customer_id THEN 'Customer mismatch'
+                    ELSE 'Matched, pending review' END AS match_status
+        FROM customer_refund_claims c LEFT JOIN erp_orders o USING (order_id)
+        WHERE (? IS NULL OR c.order_id = ?) ORDER BY c.claim_date, c.claim_id
+    """
+    with get_connection(db_path) as conn:
+        return [dict(row, fx_rate=str(FX_RATES_TO_USD[row["orig_currency"]]))
+                for row in conn.execute(sql, (order_id, order_id))]
 
 
 def get_data_health_summary(db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, Any]:
@@ -313,7 +316,7 @@ def get_data_health_summary(db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, 
             ).fetchone()[0]
         )
     q_total = sum(q_by_source.values())
-    total_loaded = erp_total + trk_total + inv_total
+    total_loaded = erp_total + trk_total + inv_total + len(get_refund_claims(db_path))
     quality_score = round((total_loaded / (total_loaded + q_total)) * 100, 1) if (total_loaded + q_total) else 100.0
     return {
         "reporting_date": REPORTING_DATE_ISO,
@@ -338,6 +341,7 @@ def search_shipments(
     carrier: str | None = None,
     customer_tier: str | None = None,
     exception_type: str | None = None,
+    exceptions_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Search orders, orphan invoice IDs, or orphan tracking references.
 
@@ -345,15 +349,11 @@ def search_shipments(
     redirects from Overview land on the exact matching evidence set.
     """
     q = query.strip().lower()
-    allowed_order_ids: set[str] | None = None
-    if exception_type and exception_type != "All":
-        exc_matches = get_exceptions(
-            db_path=db_path,
-            carrier=carrier,
-            customer_tier=customer_tier,
-            exception_type=exception_type,
-        )
-        allowed_order_ids = {e["order_id"] for e in exc_matches if e["order_id"]}
+    scoped = exceptions_only or any(v and v != "All" for v in (carrier, customer_tier, exception_type))
+    by_order = {}
+    if scoped:
+        for exc in get_exceptions(db_path, carrier, customer_tier, exception_type):
+            by_order.setdefault(exc["order_id"], []).append(exc)
 
     with get_connection(db_path) as conn:
         order_rows = [
@@ -394,25 +394,32 @@ def search_shipments(
                 FROM exceptions e
                 WHERE e.order_id IS NOT NULL
                   AND NOT EXISTS (SELECT 1 FROM erp_orders o WHERE o.order_id = e.order_id)
-                GROUP BY e.order_id, e.carrier
+                GROUP BY e.order_id
                 ORDER BY exposure_cents DESC, e.order_id ASC
                 """
             ).fetchall()
         ]
 
     combined = order_rows + orphan_rows
+    claims_by_order = {}
+    for claim in get_refund_claims(db_path):
+        claims_by_order.setdefault(claim["order_id"], []).append(claim["claim_id"])
     results: list[dict[str, Any]] = []
     for item in combined:
-        if carrier and carrier != "All" and item["carrier"] != carrier:
-            continue
-        if customer_tier and customer_tier != "All" and item.get("customer_tier") != customer_tier:
-            continue
-        if allowed_order_ids is not None and item["order_id"] not in allowed_order_ids:
-            continue
+        if scoped:
+            matches = by_order.get(item["order_id"], [])
+            if not matches:
+                continue
+            item["carrier"] = matches[0]["carrier"]
+            item["exception_count"] = len(matches)
+            item["exposure_cents"] = sum(
+                e["dedup_confirmed_cents"] + e["dedup_estimated_cents"] for e in matches
+            )
         if q:
             hay = " ".join([
                 str(item.get("order_id") or ""),
                 str(item.get("invoice_ids") or ""),
+                " ".join(claims_by_order.get(item["order_id"], [])),
                 str(item.get("carrier") or ""),
                 str(item.get("customer_name") or ""),
             ]).lower()
@@ -453,7 +460,7 @@ def get_order_dna(order_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> dict[
         exceptions = []
         for r in conn.execute(
             """
-            SELECT * FROM exceptions
+            SELECT * FROM financial_ledger
             WHERE order_id = ?
             ORDER BY (dedup_confirmed_cents + dedup_estimated_cents) DESC, exception_id ASC
             """,
@@ -484,6 +491,8 @@ def get_order_dna(order_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> dict[
         "exceptions": exceptions,
         "contracted_usd_cents": contracted,
         "total_invoiced_usd_cents": total_invoiced,
+        "refund_claims": get_refund_claims(db_path, order_id),
+        "fx_rates_to_usd": {code: str(rate) for code, rate in FX_RATES_TO_USD.items()},
         "billing_delta_usd_cents": (total_invoiced - contracted) if contracted is not None else None,
         "actual_delivery_at": actual_delivery,
         "promised_delivery_at": erp_order["promised_delivery_at"] if erp_order else None,
@@ -494,17 +503,28 @@ def get_order_dna(order_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> dict[
 
 
 def _rule_and_formula_for_exception(exc: dict[str, Any]) -> tuple[str, str, str]:
+    rule, formula, action = _original_rule(exc)
+    if exc.get("state") == "RESOLVED" or exc.get("paid_cents"):
+        balance = exc["eligible_cents"]
+        action = f"Review the remaining {format_usd(balance)} only." if balance else "No further recovery due."
+    return rule, formula, action
+
+
+def _original_rule(exc: dict[str, Any]) -> tuple[str, str, str]:
     sub = exc["sub_type"]
-    ev = exc.get("evidence", {})
+    ev = exc.get("evidence") or json.loads(exc.get("evidence_json", "{}"))
     if sub == "OVERCHARGE_RATE":
         return (
             "Rate overcharge beyond max(2%, $5.00) tolerance",
-            f"{format_usd(exc['invoiced_usd_cents'])} - {format_usd(exc['contracted_usd_cents'])} = {format_usd(exc['confirmed_cents'])}",
+            f"Combined {format_usd(ev.get('combined_cents', exc['invoiced_usd_cents']))} "
+            f"less contract {format_usd(exc['contracted_usd_cents'])} = "
+            f"{format_usd(ev.get('order_excess_cents', exc['confirmed_cents']))}. "
+            f"Allocated newest first, this invoice {format_usd(exc['confirmed_cents'])}.",
             f"Dispute {format_usd(exc['confirmed_cents'])} with {exc['carrier']} and hold excess payment.",
         )
     if sub == "OVERCHARGE_DUPLICATE":
         return (
-            "Second+ distinct invoice_id billing the same order_id",
+            "Same issuer, order, currency and original amount repeated at or above the contract",
             f"Full duplicate invoice amount = {format_usd(exc['confirmed_cents'])} (primary: {ev.get('primary_invoice_id', 'N/A')})",
             f"Reject duplicate invoice {exc.get('invoice_id')} and request credit memo.",
         )
@@ -538,6 +558,8 @@ def _rule_and_formula_for_exception(exc: dict[str, Any]) -> tuple[str, str, str]
             f"Unverified invoice amount = {format_usd(exc['estimated_cents'])}",
             f"Hold payment pending valid PO/order reference from {exc['carrier']}.",
         )
+    if sub in ("CARRIER_MISMATCH", "REFUND_REFERENCE_CONFLICT"):
+        return (exc["summary"], "No incremental exposure assigned.", "Verify source references.")
     if sub == "ORPHAN_TRACKING":
         return (
             "Tracking event references order_id absent from ERP",

@@ -1,83 +1,56 @@
-# SwiftSync — Financial Intelligence and Recovery for Logistics
+# SwiftSync
 
-> **Every dollar accounted for.**  
-> *Find the leak. Trace the cause. Recover the value. Prevent recurrence.*
+SwiftSync reconciles synthetic SwiftShip ERP orders, carrier scans and invoices. It explains which records disagree, estimates the exposure and keeps verified receipts separate from proposed actions. It uses Python, SQLite and Streamlit. No API key or LLM is required.
 
-SwiftSync connects three disconnected logistics feeds—**ERP orders**, **carrier tracking webhooks**, and **carrier invoices**—to safely ingest dirty data, reconcile exceptions in integer USD cents, simulate counterfactual recovery plans, and generate evidence-backed communications.
+## Run locally
 
-Built for the AntBox Forward Deployed Engineer Intern take-home assignment. Zero paid APIs, zero external API keys, and zero login required for public demo viewing.
-
-## Product Pages (`app.py` + `ui/`)
-
-1. **Overview** — Executive financial exposure hero (confirmed vs. estimated, overlap removed, verified recovered), 4 clickable mandatory KPIs with live redirects, exposure by carrier and category (Plotly), ranked top-3 action queue, source data health, and persistent filters.
-2. **Investigate (Shipment DNA)** — Search by order ID, invoice ID, carrier, or customer. Side-by-side ERP, tracking, and invoice inspection (normalized and raw JSON), contracted vs. invoiced chart, chronological UTC timeline, Evidence Passports for every exception, and downloadable JSON / CSV / Markdown evidence packages.
-3. **Recovery Lab** *(Flagship)* — Counterfactual Reconciliation Engine running on an isolated temporary SQLite copy with an explicit `claim_id` simulation ledger. Select single or multiple interventions, run the deterministic exact **0/1 knapsack effort-budget optimizer** (quarter-hour units), preserve historical SLA breach rates, keep future stalled-shipment prevention separate from current recovery, and export recovery plans (JSON / CSV / Markdown).
-4. **Data Integrity (Smart Repair Studio)** — View quarantined payloads with exact failure reasons, guided deterministic suggestions (human approval required for ambiguous values), live replay through the real ingestion pipeline, repair audit history, and an isolated **Dirty-Feed Simulator** (renamed ERP columns, duplicates, malformed dates, missing carrier codes, out-of-order tracking events).
-5. **Communications** — Top-3 evidence-based plain-English diagnoses, carrier billing dispute notice, and proactive customer update with copy/download buttons and links back to Shipment DNA. *(No real emails are sent.)*
-6. **Activity** — Operational actions (`Approve Dispute`, `Escalate`, `Mark Resolved`, `Mark Recovery Verified`, `Reopen`), immutable `action_audit_log`, strict separation of approval vs. recovered cash, ingestion run history, and Streamlit Community Cloud persistence note.
-
-## Project Structure
-
-```text
-app.py                     # Streamlit entrypoint (zero-config DB auto-init)
-.streamlit/config.toml     # Light editorial theme configuration
-src/
-├── config.py              # Fixed reporting date, seed, SLA/penalty rules, FX rates, tolerances
-├── money.py               # Decimal & integer-cents parsing, currency normalization, USD conversion
-├── dates.py               # Mixed-format timestamp parsing to UTC ISO-8601
-├── database.py            # SQLite schema & safe closing @contextmanager connection helper
-├── generate_data.py       # Deterministic synthetic raw CSV/JSON generator
-├── ingestion.py           # Safe, idempotent validation, normalization, deduplication, quarantine
-├── reconciliation.py      # 4 exception detectors, deduped exposure, top-3 corrective actions
-├── diagnosis.py           # Evidence-backed diagnoses, dispute notice, customer update
-├── recovery_lab.py        # Counterfactual Reconciliation Engine & 0/1 knapsack optimizer
-├── workflow.py            # Operational audit log, quarantine replay, dirty-feed simulator
-├── service.py             # Dashboard query layer, Shipment DNA, Evidence Package exports
-└── run_pipeline.py        # End-to-end backend CLI runner
-ui/
-├── theme.py               # Editorial fintech palette, wordmark SVG, scoped CSS
-├── components.py          # Navigation, query-param state, KPI cards, Plotly chart builders
-└── pages/                 # overview.py, investigate.py, recovery_lab.py, data_integrity.py, communications.py, activity.py
-data/raw/                  # Deterministic synthetic CSV/JSON source feeds
-tests/                     # Automated Pytest suite (ingestion, reconciliation, financials, Recovery Lab, workflow)
-ASSUMPTIONS.md             # Complete synthetic contract terms, FX rates, tolerances & limitations
-```
-
-## Quickstart (Local)
+Use Python 3.13 (tested with 3.13.2). From the repository root, create a fresh environment. On Windows PowerShell, run
 
 ```powershell
-# Activate virtual environment (Windows PowerShell)
-.\.venv\Scripts\Activate.ps1
-
-# Install dependencies (if not already installed)
-pip install -r requirements.txt
-
-# (Optional) Rebuild backend database from scratch
-python -m src.run_pipeline --reset-db
-
-# Launch the interactive SwiftSync app
-streamlit run app.py
+py -3.13 -m venv .venv
+.\.venv\Scripts\python -m pip install -r requirements.txt
+.\.venv\Scripts\python -m pip check
+.\.venv\Scripts\python -m streamlit run app.py
 ```
 
-`app.py` automatically creates and populates `data/swiftsync.db` on first startup if it does not exist.
+On macOS or Linux, the equivalent commands are
 
-## Automated Tests
-
-```powershell
-python -m pytest -v
+```sh
+python3.13 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip check
+.venv/bin/python -m streamlit run app.py
 ```
 
-## Free Deployment (Streamlit Community Cloud)
+Open the local URL printed by Streamlit. On first launch, the app initializes `data/swiftsync.db` from `data/raw/`. Use a writable checkout. The app can regenerate the synthetic feeds if an input is missing during initialization. Keep all three files together. Editing the raw files alone does not refresh a populated database.
 
-1. Push this repository (including `app.py`, `.streamlit/config.toml`, `requirements.txt`, `src/`, `ui/`, and `data/raw/`) to a public GitHub repository. Ensure `.venv/` and `data/swiftsync.db` remain gitignored.
-2. Sign in to [Streamlit Community Cloud](https://share.streamlit.io/) with GitHub.
-3. Click **Create app** → select your repository, branch (`main`), and main file path `app.py`.
-4. Leave secrets empty (no API keys or login required) and click **Deploy**.
-5. On startup, `ensure_demo_database()` automatically builds SQLite from the deterministic synthetic feeds in `data/raw/`.
+## Verify without changing operational records
 
-> **Note:** On Streamlit Community Cloud, local SQLite writes (operational actions / quarantine replays) persist within the running container and reset upon redeploy or sleep. Production deployments should swap SQLite for managed PostgreSQL.
+With the virtual environment active, run
 
-## Assignment Notes
+```sh
+python -m pytest -q -p no:cacheprovider
+python -m src.run_pipeline --no-generate --db-path ../audit.sqlite
+python -m src.run_pipeline --no-generate --db-path ../audit.sqlite
+```
 
-- **`CUSTOMER_HANDOVER.md`** is intentionally left for the applicant to author personally.
-- All financial figures are computed in Python/SQL from deterministic synthetic data (`RANDOM_SEED = 42`, `REPORTING_DATE = 2026-12-30T12:00:00Z`).
+Choose a new disposable database path outside the repository for a clean comparison, replacing `../audit.sqlite` in both commands. The second pass should add no business records or quarantines. Ingestion history grows on each run. Omitting `--no-generate` rewrites the synthetic feeds. The optional `--reset-db` flag deletes the selected database.
+
+## How it works
+
+1. `src/feed_reader.py` and `src/ingestion.py` parse the three inputs, normalize dates, currencies and carrier aliases, retain source evidence and quarantine bad records with reasons.
+2. `src/database.py` defines SQLite tables and the financial ledger. `src/reconciliation.py` matches orders, scans and bills, flags SLA breaches, billing overcharges, stalled shipments and orphan or conflicting records, and removes overlapping operational exposure.
+3. `src/service.py` supplies filtered totals and shipment evidence. `src/diagnosis.py` builds three evidence-based explanations and two downloadable email drafts. No messages are sent.
+4. `src/recovery_lab.py` models eligible actions within an effort budget. `src/workflow.py` validates state changes, records receipts and audits quarantine repairs.
+5. `app.py` routes six pages under `ui/pages/`. Overview filters and ledger selections lead to Shipment DNA Inspector. Recovery Lab models scenarios. Data Integrity houses Smart Repair Studio and the isolated Dirty-Feed Simulator. Communications provides drafts. Activity records decisions and evidence.
+
+## Interpretation and limits
+
+- The seed uses a fixed reporting instant of 2026-12-30 12:00 UTC. The totals are a snapshot, not monthly savings. FX rates, tolerances, credits and effort estimates are synthetic assumptions in `src/config.py` and `src/recovery_lab.py`.
+- A confirmed discrepancy meets a rule. Carrier acceptance and receipt of money are separate events. Unmatched invoices and refund requests require verification. Prevention is a separate scenario.
+- Recovery bundles span all service tiers for a carrier. Quarantine counts cover all inputs. The simulator uses a temporary database. Actual repairs and workflow actions write to the shared demo database.
+- There is no user authentication, payment integration or durable hosted storage guarantee. Only use synthetic data. Anyone with access to a public demo may change shared demo records.
+
+## Release and deployment
+
+See [FINAL_VERIFICATION.md](FINAL_VERIFICATION.md) for the compliance matrix, verified figures, formulas, deployment steps and remaining release gates. The live entry point is `app.py`. Include `src/feed_reader.py`, all application modules, configuration, requirements and the three raw feeds in a release. Exclude local databases, environments, secrets and private review documents. The assignment requires the applicant to write the customer handover independently.

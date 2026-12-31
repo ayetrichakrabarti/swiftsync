@@ -1,6 +1,6 @@
 # SwiftSync — Synthetic Assumptions, Financial Rules & Limitations
 
-All synthetic rules live in [src/config.py](src/config.py) so they are transparent, deterministic, and easy to inspect during review or interviews.
+Contract rates and thresholds live in [src/config.py](src/config.py). The rules below explain the calculations and limits of the synthetic scenario.
 
 ## 1. Fixed Reporting Date & Seed
 
@@ -44,7 +44,8 @@ All monetary amounts are converted to **integer USD cents** using `Decimal` arit
 | `Enterprise` | 48 hours | 15% of contracted rate | `$250.00` (25,000 cents) |
 | `Standard` | 96 hours | 5% of contracted rate | `$75.00` (7,500 cents) |
 
-- **Grace period:** 0 minutes — any `DELIVERED` event strictly after `promised_delivery_at` is an SLA breach.
+- The windows above drive synthetic data generation. Reconciliation uses the explicit ERP promise. Date-only promises expire at 23:59:59 UTC. Explicit midnight keeps its original meaning.
+- Compare the first delivery by event time against the promise with zero grace. A later contradictory scan is flagged for review. Workflow actions and credits do not change historical service performance.
 - **Confirmed vs. Estimated:**
   - `LATE_DELIVERY` (delivered after promised time) → **confirmed** SLA liability.
   - `OVERDUE_UNDELIVERED` (still open past `promised_delivery_at` at `REPORTING_DATE`) → **estimated** SLA exposure.
@@ -56,8 +57,10 @@ All monetary amounts are converted to **integer USD cents** using `Decimal` arit
 - Invoices are evaluated strictly once in priority order to prevent double-counting:
   1. `ORPHAN_INVOICE` (unknown `order_id`): **estimated** exposure = full `amount_usd_cents`.
   2. `OVERCHARGE_CANCELLED` (order status is `CANCELLED`): **confirmed** discrepancy = full `amount_usd_cents`.
-  3. `OVERCHARGE_DUPLICATE` (second+ **distinct** `invoice_id` billing the same `order_id`, ordered by `invoice_date, invoice_id`): **confirmed** discrepancy = full `amount_usd_cents`. (Note: exact re-sent same `invoice_id` rows are idempotently skipped during ingestion.)
-  4. `OVERCHARGE_RATE` (primary invoice where `invoiced - contracted > tolerance`): **confirmed** discrepancy = full excess `invoiced - contracted` (not just the amount above tolerance).
+  3. Treat a repeated full charge as a duplicate only for matching order, issuer, original currency and amount at or above the contract. The first invoice by date then ID is the primary. Equal instalments below the contract remain components of split billing. This inference needs confirmation from invoice line items in production.
+  4. Sum the remaining converted charges once per order. If the sum exceeds contract plus tolerance, allocate the entire excess to the newest charges first, capped at each invoice amount. Charge the issuing carrier. A known carrier mismatch is a separate review flag with no incremental exposure.
+- A single separator followed by three digits is ambiguous. Reject it, invalid grouping, amounts below one converted USD cent after rounding, and conflicting currency fields. Convert each valid line individually using the fixed rates above.
+- Refund requests enter the billing CSV with `record_type=REFUND_CLAIM`, `claim_id`, `order_id`, optional `customer_id`, `claim_date`, `claim_amount` and `currency`. The existing invoice columns also work with `invoice_status=REFUND_CLAIM`. Keep original payloads and currencies. Unmatched references require review. Requests are shown separately pending approval and may overlap customer SLA credits. They do not increase freight charges, recovery or total exposure.
 
 ## 8. Stalled Shipments
 
@@ -72,7 +75,14 @@ All monetary amounts are converted to **integer USD cents** using `Decimal` arit
 - When the **same order** triggers both `SLA_BREACH` and `STALLED_SHIPMENT`, both rows are retained for operational visibility, **but** only the larger exposure counts toward `dedup_confirmed_cents` / `dedup_estimated_cents` (ties prefer confirmed over estimated, then `SLA_BREACH`). The excluded row carries an explicit `dedup_note`.
 - `STATUS_CONFLICT` and `ORPHAN_TRACKING` carry `$0.00` direct financial exposure (`review_required`) to avoid inventing uncontracted penalties or duplicating existing SLA/billing amounts.
 
-## 10. Known Limitations
+## 10. Recovery and verification
+
+- Historical exposure is confirmed plus estimated after overlap exclusions. Outstanding exposure subtracts cumulative verified receipts. Resolution alone does not prove payment.
+- Potential recovery is the unpaid balance on confirmed billing and late-delivery claims, excluding resolved items. Equivalent reimbursement for late delivery is a synthetic assumption. Orphan invoices require verification. Overdue undelivered orders, pending refunds and future prevention do not count as cash.
+- Receipts must be positive, cumulative, increasing and within the confirmed claim. Each action has a UTC audit timestamp. Actions cannot erase a verified receipt.
+- The optimizer selects indivisible carrier/action bundles with a default six-hour budget. Effort per item is 0.5 hours for duplicates, 0.75 for cancelled billing, late credits or silent scans, and 1 for rate disputes or missing scans. Available time is rounded down to quarter hours. Modelled values assume full acceptance and, when requested, complete avoidance of the selected future stall risk. Per-hour amounts use half-up rounding to cents.
+
+## 11. Known Limitations
 
 - Synthetic FX rates are fixed constants rather than invoice-date historical spot rates.
 - European comma-decimal parsing (`320,50`) handles unambiguous 1–2 trailing decimal digits; ambiguous values are flagged/rejected.

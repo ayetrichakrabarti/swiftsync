@@ -22,7 +22,7 @@ from __future__ import annotations
 import csv
 import io
 import json
-import shutil
+from decimal import Decimal, ROUND_HALF_UP
 import tempfile
 from collections import defaultdict
 from dataclasses import asdict, dataclass
@@ -41,7 +41,6 @@ EFFORT_HOURS_PER_ITEM: dict[str, float] = {
     "OVERCHARGE_RATE": 1.00,
     "LATE_DELIVERY": 0.75,
     "OVERDUE_UNDELIVERED": 1.00,
-    "ORPHAN_INVOICE": 1.25,
     "NO_RECENT_SCAN": 0.75,
     "NO_TRACKING_EVENTS": 1.00,
 }
@@ -53,17 +52,15 @@ ATTRIBUTION_PRIORITY = {
     "OVERCHARGE_RATE": 3,
     "LATE_DELIVERY": 4,
     "OVERDUE_UNDELIVERED": 5,
-    "ORPHAN_INVOICE": 6,
     "NO_RECENT_SCAN": 7,
     "NO_TRACKING_EVENTS": 8,
 }
 
 ACTION_META: dict[str, tuple[str, str, str]] = {
-    "DUP_INV": ("Dispute Duplicate Invoices", "recovery", "Submit credit memo rejection for second distinct invoices billing the same order."),
+    "DUP_INV": ("Dispute Duplicate Invoices", "recovery", "Dispute repeated full charges from the same issuer in the same currency."),
     "CANC_INV": ("Dispute Cancelled-Order Billing", "recovery", "Hold payment and contest invoices issued against ERP-cancelled orders."),
     "RATE_OVER": ("Recover Rate Overcharges", "recovery", "Issue variance dispute for invoices exceeding contracted rate plus tolerance."),
     "SLA_CLAIM": ("Claim Eligible SLA Credits", "recovery", "File carrier service-credit claim for confirmed late deliveries (preserves historical SLA breach rate)."),
-    "ORPH_INV": ("Verify Orphan Invoices", "recovery", "Require valid PO/order reference before releasing payment on unmatched carrier invoices."),
     "PREVENT_STALL": ("Prevent Stalled-Shipment Losses", "prevention", "Deploy automated >24h silent-scan dispatch alerts to avoid future expedite/churn losses."),
 }
 
@@ -96,7 +93,6 @@ def _sub_type_to_action_kind(sub_type: str) -> str | None:
         "OVERCHARGE_CANCELLED": "CANC_INV",
         "OVERCHARGE_RATE": "RATE_OVER",
         "LATE_DELIVERY": "SLA_CLAIM",
-        "ORPHAN_INVOICE": "ORPH_INV",
         "NO_RECENT_SCAN": "PREVENT_STALL",
         "NO_TRACKING_EVENTS": "PREVENT_STALL",
     }
@@ -106,8 +102,15 @@ def _sub_type_to_action_kind(sub_type: str) -> str | None:
 def _copy_db_to_temp(source_db: Path | str, temp_dir: str) -> Path:
     src = Path(source_db)
     dst = Path(temp_dir) / "simulation_copy.db"
-    shutil.copy2(src, dst)
+    with get_connection(src) as source, get_connection(dst) as target:
+        source.backup(target)
     return dst
+
+
+def _hourly(cents: int, hours: float) -> int:
+    if not hours:
+        return 0
+    return int((Decimal(cents) / Decimal(str(hours))).quantize(Decimal(1), rounding=ROUND_HALF_UP))
 
 
 def build_claim_ledger_and_interventions(
@@ -119,8 +122,9 @@ def build_claim_ledger_and_interventions(
             dict(r)
             for r in conn.execute(
                 """
-                SELECT * FROM exceptions
-                WHERE (dedup_confirmed_cents + dedup_estimated_cents) > 0
+                SELECT * FROM financial_ledger
+                WHERE state != 'RESOLVED' AND (eligible_cents > 0 OR
+                    (exception_type = 'STALLED_SHIPMENT' AND dedup_estimated_cents > 0))
                 ORDER BY exception_id ASC
                 """
             ).fetchall()
@@ -136,7 +140,7 @@ def build_claim_ledger_and_interventions(
             # OVERDUE_UNDELIVERED stays as unrecovered active risk until delivery resolves
             continue
 
-        dedup_conf = int(row["dedup_confirmed_cents"])
+        dedup_conf = int(row["eligible_cents"])
         dedup_est = int(row["dedup_estimated_cents"])
         effective_cents = dedup_conf + dedup_est
         if effective_cents <= 0:
@@ -149,6 +153,9 @@ def build_claim_ledger_and_interventions(
 
         claim = {
             "claim_id": claim_id,
+            "verified_cents": row["paid_cents"],
+            "gross_confirmed_cents": row["dedup_confirmed_cents"],
+            "evidence": json.loads(row["evidence_json"]),
             "exception_id": row["exception_id"],
             "order_id": row["order_id"],
             "invoice_id": row["invoice_id"],
@@ -175,7 +182,7 @@ def build_claim_ledger_and_interventions(
         conf_cents = sum(c["confirmed_cents"] for c in items)
         est_cents = sum(c["estimated_cents"] for c in items)
         effort = round(sum(c["effort_hours"] for c in items), 2)
-        roi = int(round(total_cents / effort)) if effort > 0 else 0
+        roi = _hourly(total_cents, effort)
         exc_ids = tuple(sorted({c["exception_id"] for c in items}))
         ord_ids = tuple(sorted({c["order_id"] for c in items if c["order_id"]}))
         rec_ids = tuple(sorted({(c["invoice_id"] or c["order_id"] or c["exception_id"]) for c in items}))
@@ -232,7 +239,18 @@ def optimize_recovery_plan(
         i for i in interventions
         if include_prevention or i.claim_category == "recovery"
     ]
-    budget_units = max(0, int(round(effort_budget_hours * 4)))
+    # Only disjoint bundles can be valued additively in a knapsack.
+    unique = {}
+    seen = set()
+    for item in candidates:
+        if unique.get(item.action_id) == item:
+            continue
+        if item.action_id in unique or seen.intersection(item.claim_ids):
+            raise ValueError("Overlapping claim bundles cannot be optimized as independent actions")
+        seen.update(item.claim_ids)
+        unique[item.action_id] = item
+    candidates = list(unique.values())
+    budget_units = max(0, int(Decimal(str(effort_budget_hours)) * 4))
     if not candidates or budget_units == 0:
         return {
             "budget_hours": round(max(0.0, effort_budget_hours), 2),
@@ -316,7 +334,8 @@ def run_counterfactual_simulation(
     recoverable_total = recoverable_confirmed + recoverable_estimated
     prevention_opportunity = sum(c["effective_cents"] for c in selected_prevention_claims)
 
-    baseline_total = int(baseline["total_at_risk_cents"])
+    verified = baseline["verified_cents"]
+    baseline_total = baseline["total_at_risk_cents"] - verified
     # Future prevention reduces modeled ongoing exposure separately; current recovery
     # reflects historical/active recoverable claims only.
     remaining_after_recovery = max(0, baseline_total - recoverable_total)
@@ -324,12 +343,8 @@ def run_counterfactual_simulation(
         0, baseline_total - recoverable_total - prevention_opportunity
     )
     total_effort = round(sum(a.effort_hours for a in selected_actions), 2)
-    recovery_per_hour = int(round((recoverable_total) / total_effort)) if total_effort > 0 else 0
-    total_value_per_hour = (
-        int(round((recoverable_total + prevention_opportunity) / total_effort))
-        if total_effort > 0
-        else 0
-    )
+    recovery_per_hour = _hourly(recoverable_total, total_effort)
+    total_value_per_hour = _hourly(recoverable_total + prevention_opportunity, total_effort)
 
     total_exceptions = int(baseline["exception_count"])
     exceptions_addressed = len(addressed_exception_ids)
@@ -339,11 +354,16 @@ def run_counterfactual_simulation(
         "simulated_at": REPORTING_DATE_ISO,
         "is_simulation": True,
         "isolated_copy_used": True,
+        "selected_claims": selected_recovery_claims + selected_prevention_claims,
         "selected_actions": [asdict(a) for a in selected_actions],
         "selected_action_ids": [a.action_id for a in selected_actions],
         "baseline": {
             "total_at_risk_cents": baseline_total,
-            "confirmed_cents": int(baseline["confirmed_cents"]),
+            "original_exposure_cents": baseline["total_at_risk_cents"],
+            "verified_cents": verified,
+            "potential_recovery_cents": baseline["potential_recovery_cents"],
+            "unverified_invoice_cents": baseline["unverified_invoice_cents"],
+            "confirmed_cents": baseline["confirmed_cents"] - verified,
             "estimated_cents": int(baseline["estimated_cents"]),
             "exception_count": total_exceptions,
             "overlap_removed_cents": int(baseline["overlap_removed_cents"]),
@@ -378,8 +398,11 @@ def run_counterfactual_simulation(
             "Simulation runs on a temporary SQLite copy using an explicit claim-level ledger derived from real exceptions; source DB is never mutated.",
             "Assumes 100% success rate on selected disputes/claims — real-world recovery depends on carrier acceptance and contract evidence.",
             "Historical SLA breach counts and rates are preserved unchanged even when SLA compensation claims are simulated.",
-            "Future stalled-shipment prevention is reported separately from current recoverable discrepancies.",
-            "Effort hours per record are documented operational heuristics (0.50h–1.25h/item), not measured timesheet data.",
+            "Prevention assumes the entire estimated stalled risk can be avoided. It is not present cash.",
+            "Orphan invoices, refund requests and overdue undelivered orders are excluded from recovery.",
+            "Confirmed late-delivery credits assume equivalent carrier reimbursement. Contract review is required.",
+            "Only outstanding confirmed balances are eligible. Resolved items are excluded. Each bundle is indivisible.",
+            "Effort hours per record are documented operational heuristics (0.50h–1.00h/item), not measured timesheet data.",
             "This is a modeled counterfactual estimate, NOT confirmed cash recovered.",
         ],
     }
@@ -433,6 +456,7 @@ def export_recovery_plan_markdown(sim_result: dict[str, Any]) -> str:
         "",
         f"- **Simulated at:** {sim_result['simulated_at']}",
         "- **Status:** MODELED SIMULATION — NOT ACTUAL RECOVERED CASH",
+        f"- **Verified recovery:** {format_usd(base['verified_cents'])}",
         f"- **Baseline exposure:** {format_usd(base['total_at_risk_cents'])} ({base['exception_count']} exceptions)",
         f"- **Modeled recoverable value:** {format_usd(sim['recoverable_cents'])} "
         f"(confirmed {format_usd(sim['recoverable_confirmed_cents'])}, estimated {format_usd(sim['recoverable_estimated_cents'])})",
